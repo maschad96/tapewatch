@@ -1,0 +1,502 @@
+"""Custom Textual widgets and interactive modals for Tapewatch."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from rich.text import Text
+from textual.app import ComposeResult
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.message import Message
+from textual.screen import ModalScreen
+from textual.widgets import Button, Input, OptionList, Static
+from textual.widgets.option_list import Option
+
+from tapewatch.classifier import format_dollars
+from tapewatch.config import parse_ticker_input
+from tapewatch.models import (
+    MarketSession,
+    OptionPrint,
+    Sentiment,
+    SentimentFilter,
+    SharePrint,
+    TickerSnapshot,
+)
+
+ET = ZoneInfo("America/New_York")
+
+
+def sentiment_style(s: Sentiment) -> str:
+    return {
+        Sentiment.STRONG_BULL: "bold #22c55e",
+        Sentiment.BULLISH: "#4ade80",
+        Sentiment.NEUTRAL: "#94a3b8",
+        Sentiment.BEARISH: "#f87171",
+        Sentiment.STRONG_BEAR: "bold #ef4444",
+    }[s]
+
+
+def side_style(side_val: str) -> str:
+    if side_val in ("AA", "ASK", "UP"):
+        return "bold #22c55e"
+    if side_val in ("BB", "BID", "DN"):
+        return "bold #ef4444"
+    return "#94a3b8"
+
+
+def format_et_time(ts: datetime, include_date: bool = False) -> str:
+    local = ts.astimezone(ET)
+    if include_date:
+        return local.strftime("%m/%d %H:%M")
+    return local.strftime("%H:%M:%S")
+
+
+class HeaderPulseBar(Static):
+    """Top trading-desk header with provider status, aggregate bull/bear meter, and ET clock."""
+
+    def render_status(
+        self,
+        *,
+        provider: str,
+        ws_live: bool,
+        session: MarketSession,
+        bull_dollars: float,
+        bear_dollars: float,
+        sentiment_filter: SentimentFilter,
+        active_ticker: str | None,
+        paused: bool,
+        queued: int,
+        last_error: str,
+    ) -> None:
+        now_et = datetime.now(ET).strftime("%H:%M:%S ET")
+        total = bull_dollars + bear_dollars
+        bull_pct = (bull_dollars / total * 100.0) if total > 0 else 50.0
+        net = bull_dollars - bear_dollars
+
+        bar_len = 14
+        filled = round(bar_len * bull_pct / 100.0)
+        filled = max(0, min(bar_len, filled))
+
+        t = Text()
+        t.append("◆ TAPEWATCH ", style="bold #38bdf8")
+
+        feed_lbl = f"{provider.upper()} WS" if ws_live else f"{provider.upper()} LIVE"
+        feed_style = "bold #22c55e" if ws_live else "bold #38bdf8"
+        t.append(f"[{feed_lbl}]", style=feed_style)
+        t.append(" ")
+
+        sess_color = {
+            MarketSession.REGULAR: "bold #22c55e",
+            MarketSession.PRE: "bold #f59e0b",
+            MarketSession.POST: "bold #f59e0b",
+            MarketSession.CLOSED: "bold #94a3b8",
+        }[session]
+        t.append(f"[{session.value}]", style=sess_color)
+
+        if paused:
+            t.append(f"  ⏸ PAUSED ({queued})", style="bold #f59e0b")
+
+        t.append("   Flow: ", style="#94a3b8")
+        t.append("█" * filled, style="#22c55e")
+        t.append("█" * (bar_len - filled), style="#ef4444")
+        t.append(
+            f" {bull_pct:4.0f}% BULL",
+            style="bold #22c55e"
+            if bull_pct >= 52
+            else ("bold #ef4444" if bull_pct <= 48 else "#e2e8f0"),
+        )
+        t.append(
+            f" (Net {'+' if net >= 0 else ''}{format_dollars(net)})",
+            style="#4ade80" if net >= 0 else "#f87171",
+        )
+
+        scope = active_ticker or "ALL"
+        t.append(f"   Scope: {scope}", style="bold #38bdf8")
+        t.append(f"  Filter: {sentiment_filter.value}", style="#cbd5e1")
+        t.append(f"   {now_et}", style="bold #e2e8f0")
+
+        if last_error:
+            t.append(f"  ! {last_error[:45]}", style="bold #f59e0b")
+
+        self.update(t)
+
+
+class TickerChip(Static):
+    """Clickable watchlist summary chip showing price, % change, and shares/options bias."""
+
+    class Selected(Message):
+        def __init__(self, symbol: str | None) -> None:
+            self.symbol = symbol
+            super().__init__()
+
+    def __init__(self, symbol: str | None, hotkey: str = "") -> None:
+        super().__init__("")
+        self.symbol = symbol  # None represents ALL
+        self.hotkey = hotkey
+
+    def on_click(self) -> None:
+        self.post_message(self.Selected(self.symbol))
+
+    def set_active(self, active: bool) -> None:
+        self.set_class(active, "active")
+
+    def refresh_all_chip(self, count: int, bull_d: float, bear_d: float) -> None:
+        total = bull_d + bear_d
+        bull_pct = (bull_d / total * 100.0) if total > 0 else 50.0
+        self.set_class(bull_pct >= 55, "bull")
+        self.set_class(bull_pct <= 45, "bear")
+
+        t = Text()
+        t.append(f"[{self.hotkey}] ", style="#64748b")
+        t.append("ALL", style="bold #f8fafc")
+        t.append(f" ({count})\n", style="#94a3b8")
+        bias_txt = "▲ BULL" if bull_pct >= 55 else ("▼ BEAR" if bull_pct <= 45 else "· MIXED")
+        bias_st = (
+            "bold #22c55e" if bull_pct >= 55 else ("bold #ef4444" if bull_pct <= 45 else "#94a3b8")
+        )
+        t.append(f"{bias_txt} {bull_pct:.0f}%\n", style=bias_st)
+        net = bull_d - bear_d
+        t.append(
+            f"Net {'+' if net >= 0 else ''}{format_dollars(net)}",
+            style="#4ade80" if net >= 0 else "#f87171",
+        )
+        self.update(t)
+
+    def refresh_snapshot(self, snap: TickerSnapshot | None) -> None:
+        sym = self.symbol or "?"
+        if snap is None or snap.price <= 0:
+            t = Text()
+            if self.hotkey:
+                t.append(f"[{self.hotkey}] ", style="#64748b")
+            t.append(f"{sym}\n", style="bold #f8fafc")
+            t.append("Loading...", style="#64748b")
+            self.update(t)
+            return
+
+        overall = snap.overall_sentiment
+        self.set_class(overall.is_bullish, "bull")
+        self.set_class(overall.is_bearish, "bear")
+
+        t = Text()
+        if self.hotkey:
+            t.append(f"[{self.hotkey}]", style="#64748b")
+        label = f"{sym}*" if snap.is_proxy else sym
+        t.append(f"{label:<6}", style="bold #f8fafc")
+        sig = "▲" if overall.is_bullish else ("▼" if overall.is_bearish else "·")
+        sig_word = "BULL" if overall.is_bullish else ("BEAR" if overall.is_bearish else "MIX")
+        t.append(f" {sig}{sig_word}\n", style=sentiment_style(overall))
+
+        px_str = f"{snap.price:,.0f}" if snap.price >= 10000 else f"{snap.price:.2f}"
+        chg_style = "#22c55e" if snap.change_pct >= 0 else "#ef4444"
+        t.append(f"{px_str} ", style="#e2e8f0")
+        t.append(f"{snap.change_pct:+.2f}%\n", style=chg_style)
+
+        sh = snap.shares_sentiment
+        op = snap.options_sentiment
+        t.append("S:", style="#64748b")
+        t.append(
+            "▲" if sh.is_bullish else ("▼" if sh.is_bearish else "·"), style=sentiment_style(sh)
+        )
+        t.append(" O:", style="#64748b")
+        t.append(
+            "▲" if op.is_bullish else ("▼" if op.is_bearish else "·"), style=sentiment_style(op)
+        )
+        net = snap.net_flow_dollars
+        if abs(net) >= 1000:
+            t.append(
+                f" {'+' if net >= 0 else ''}{format_dollars(net)}",
+                style="#4ade80" if net >= 0 else "#f87171",
+            )
+        self.update(t)
+
+
+class SentimentInspector(Static):
+    """Bottom inspector explaining the selected print or active ticker's order-flow verdict."""
+
+    def show_share_print(self, pr: SharePrint, snap: TickerSnapshot | None) -> None:
+        t = Text()
+        t.append("SHARE PRINT  ", style="bold #38bdf8")
+        sym_txt = (
+            f"{pr.symbol} (via {pr.source_symbol})" if pr.symbol != pr.source_symbol else pr.symbol
+        )
+        t.append(f"{sym_txt}  ", style="bold #f8fafc")
+        t.append(f"{pr.sentiment.short_label}  ", style=sentiment_style(pr.sentiment))
+        t.append(
+            f"{pr.size:,} sh @ ${pr.price:.2f} ({format_dollars(pr.notional)})  ",
+            style="#e2e8f0",
+        )
+        t.append(f"Side: {pr.side.value}  ", style=side_style(pr.side.value))
+        if pr.tags:
+            t.append("[" + " ".join(pr.tags) + "] ", style="bold #f59e0b")
+        t.append(f"\nWhy: {pr.reason}", style="#cbd5e1")
+        if snap and snap.vwap:
+            rel = "above" if pr.price >= snap.vwap else "below"
+            t.append(
+                f"  |  Session VWAP: ${snap.vwap:.2f} ({rel})  |  "
+                f"Ticker Shares Bull {format_dollars(snap.share_bull_dollars)} vs "
+                f"Bear {format_dollars(snap.share_bear_dollars)}",
+                style="#94a3b8",
+            )
+        self.update(t)
+
+    def show_option_print(self, pr: OptionPrint, snap: TickerSnapshot | None) -> None:
+        t = Text()
+        t.append("OPTION FLOW  ", style="bold #a855f7")
+        sym_txt = (
+            f"{pr.symbol} (via {pr.source_symbol})" if pr.symbol != pr.source_symbol else pr.symbol
+        )
+        t.append(f"{sym_txt} {pr.contract_label} ({pr.dte}DTE)  ", style="bold #f8fafc")
+        t.append(f"{pr.sentiment.short_label}  ", style=sentiment_style(pr.sentiment))
+        t.append(
+            f"{pr.size:,}x @ ${pr.price:.2f} (Prem {format_dollars(pr.premium)})  ",
+            style="#e2e8f0",
+        )
+        t.append(f"Vol {pr.volume:,} / OI {pr.open_interest:,}  ", style="#cbd5e1")
+        if pr.implied_volatility:
+            t.append(f"IV {pr.implied_volatility * 100:.1f}%  ", style="#94a3b8")
+        if pr.tags:
+            t.append("[" + " ".join(pr.tags) + "]", style="bold #f59e0b")
+        t.append(f"\nWhy: {pr.reason}", style="#cbd5e1")
+        if snap:
+            calls_d = format_dollars(snap.option_call_dollars)
+            puts_d = format_dollars(snap.option_put_dollars)
+            t.append(
+                f"  |  Ticker Opts Bull {format_dollars(snap.option_bull_dollars)} vs "
+                f"Bear {format_dollars(snap.option_bear_dollars)}  "
+                f"(Calls {calls_d} / Puts {puts_d})",
+                style="#94a3b8",
+            )
+        self.update(t)
+
+    def show_ticker_summary(self, snap: TickerSnapshot | None, active_ticker: str | None) -> None:
+        t = Text()
+        if snap is None:
+            t.append("WATCHLIST OVERVIEW  ", style="bold #38bdf8")
+            t.append(
+                "Select any print in Shares Tape or Options Tape to inspect exact bullish/bearish "
+                "order-flow logic. Press [a] to add tickers or [x] to remove.\n",
+                style="#94a3b8",
+            )
+            t.append(
+                "Note: * marks index tickers whose liquid ETF proxy supplies shares & options tape "
+                "(e.g. DJI -> ^DJI spot + DIA tape/options).",
+                style="#64748b",
+            )
+            self.update(t)
+            return
+
+        t.append(f"{snap.symbol} SUMMARY  ", style="bold #38bdf8")
+        if snap.is_proxy:
+            t.append(f"(Index {snap.spot_symbol} · tape via {snap.tape_symbol})  ", style="#f59e0b")
+        t.append(
+            f"{snap.overall_sentiment.short_label}  ", style=sentiment_style(snap.overall_sentiment)
+        )
+        t.append(f"Spot {snap.price:,.2f} ({snap.change_pct:+.2f}%)  ", style="#e2e8f0")
+        if snap.vwap:
+            t.append(f"VWAP {snap.vwap:.2f}  ", style="#94a3b8")
+        if snap.bid and snap.ask:
+            t.append(f"NBBO {snap.bid:.2f}x{snap.ask:.2f}", style="#94a3b8")
+        sh_bull = format_dollars(snap.share_bull_dollars)
+        sh_bear = format_dollars(snap.share_bear_dollars)
+        op_bull = format_dollars(snap.option_bull_dollars)
+        op_bear = format_dollars(snap.option_bear_dollars)
+        t.append(
+            f"\nShares: Bull {sh_bull} vs Bear {sh_bear}  |  "
+            f"Options: Bull {op_bull} vs Bear {op_bear}",
+            style="#cbd5e1",
+        )
+        if snap.top_bull_contract:
+            t.append(f"  |  Top Bull: {snap.top_bull_contract}", style="#22c55e")
+        if snap.top_bear_contract:
+            t.append(f"  |  Top Bear: {snap.top_bear_contract}", style="#ef4444")
+        self.update(t)
+
+
+class AddTickerModal(ModalScreen[list[str] | None]):
+    """Modal dialog to validate and add one or more tickers."""
+
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def __init__(self, validator: Callable[[str], Awaitable[tuple[bool, str]]]) -> None:
+        super().__init__()
+        self._validator = validator
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="modal-box"):
+            yield Static("Add Tickers to Watchlist", id="modal-title")
+            yield Static(
+                "Enter one or more symbols separated by spaces or commas "
+                "(e.g. AMD, PLTR, IWM, SPX).",
+                id="modal-hint",
+            )
+            yield Input(placeholder="AMD, PLTR, AAPL", id="ticker-input")
+            yield Static("", id="modal-status")
+            with Horizontal(id="modal-buttons"):
+                yield Button("Cancel", variant="default", id="cancel-btn")
+                yield Button("Add", variant="primary", id="submit-btn")
+
+    def on_mount(self) -> None:
+        self.query_one("#ticker-input", Input).focus()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "cancel-btn":
+            self.dismiss(None)
+        elif event.button.id == "submit-btn":
+            await self._submit()
+
+    async def on_input_submitted(self, _event: Input.Submitted) -> None:
+        await self._submit()
+
+    async def _submit(self) -> None:
+        inp = self.query_one("#ticker-input", Input)
+        status = self.query_one("#modal-status", Static)
+        submit_btn = self.query_one("#submit-btn", Button)
+        raw = inp.value
+        try:
+            symbols = parse_ticker_input(raw)
+        except ValueError as exc:
+            status.update(Text(str(exc), style="bold #ef4444"))
+            return
+
+        submit_btn.disabled = True
+        status.update(Text(f"Verifying {', '.join(symbols)} against live feed...", style="#38bdf8"))
+        valid: list[str] = []
+        errors: list[str] = []
+        for sym in symbols:
+            ok, msg = await self._validator(sym)
+            if ok:
+                valid.append(sym)
+            else:
+                errors.append(msg)
+
+        submit_btn.disabled = False
+        if not valid:
+            status.update(Text(" | ".join(errors), style="bold #ef4444"))
+            return
+        self.dismiss(valid)
+
+
+class RemoveTickerModal(ModalScreen[str | None]):
+    """Modal dialog to pick and remove a ticker from the watchlist."""
+
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def __init__(self, tickers: list[str], snapshots: dict[str, TickerSnapshot]) -> None:
+        super().__init__()
+        self._tickers = tickers
+        self._snapshots = snapshots
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="modal-box"):
+            yield Static("Remove Ticker from Watchlist", id="modal-title")
+            yield Static(
+                "Select a ticker and press Enter to remove it (changes save immediately).",
+                id="modal-hint",
+            )
+            options: list[Option] = []
+            for sym in self._tickers:
+                snap = self._snapshots.get(sym)
+                if snap and snap.price > 0:
+                    label = (
+                        f"{sym:<8}  {snap.price:>9,.2f}  {snap.change_pct:+6.2f}%  "
+                        f"{snap.overall_sentiment.short_label}"
+                    )
+                else:
+                    label = f"{sym:<8}  (loading)"
+                options.append(Option(label, id=sym))
+            yield OptionList(*options, id="remove-list")
+            with Horizontal(id="modal-buttons"):
+                yield Button("Cancel", variant="default", id="cancel-btn")
+                yield Button("Remove", variant="error", id="remove-btn")
+
+    def on_mount(self) -> None:
+        ol = self.query_one("#remove-list", OptionList)
+        ol.focus()
+        if self._tickers:
+            ol.highlighted = 0
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option.id:
+            self.dismiss(str(event.option.id))
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "cancel-btn":
+            self.dismiss(None)
+        elif event.button.id == "remove-btn":
+            ol = self.query_one("#remove-list", OptionList)
+            if ol.highlighted is not None and 0 <= ol.highlighted < len(self._tickers):
+                self.dismiss(self._tickers[ol.highlighted])
+
+
+class HelpModal(ModalScreen[None]):
+    """Signal classification legend and keyboard shortcuts."""
+
+    BINDINGS = [("escape", "close", "Close"), ("q", "close", "Close"), ("?", "close", "Close")]
+
+    def compose(self) -> ComposeResult:
+        legend = Text()
+        legend.append("HOW BULLISH VS BEARISH IS IDENTIFIED\n", style="bold #38bdf8")
+        legend.append("\nShares Tape (Lee-Ready Order Flow):\n", style="bold #f8fafc")
+        legend.append("  • AA / ASK (at or above ask)   -> ", style="#cbd5e1")
+        legend.append("▲ BULLISH / ▲▲ STRONG BULL\n", style="bold #22c55e")
+        legend.append("  • BB / BID (at or below bid)   -> ", style="#cbd5e1")
+        legend.append("▼ BEARISH / ▼▼ STRONG BEAR\n", style="bold #ef4444")
+        legend.append("  • Inside spread / 1m bars      -> ", style="#cbd5e1")
+        legend.append("Tick rule (UP = Bull, DN = Bear, MID = Neutral)\n", style="#94a3b8")
+        legend.append(
+            "  • Tags: WHALE (>=$1M), BLOCK (>=$250K / 10K sh), "
+            "SWEEP (through NBBO), WS (live tick)\n",
+            style="#f59e0b",
+        )
+        legend.append("\nOptions Tape (Quote Rule x Call/Put):\n", style="bold #f8fafc")
+        legend.append("  • CALL bought at/above ASK     -> ", style="#cbd5e1")
+        legend.append("▲ BULLISH\n", style="bold #22c55e")
+        legend.append("  • PUT  sold   at/below BID     -> ", style="#cbd5e1")
+        legend.append("▲ BULLISH (short put floor)\n", style="bold #22c55e")
+        legend.append("  • PUT  bought at/above ASK     -> ", style="#cbd5e1")
+        legend.append("▼ BEARISH\n", style="bold #ef4444")
+        legend.append("  • CALL sold   at/below BID     -> ", style="#cbd5e1")
+        legend.append("▼ BEARISH (call overwrite)\n", style="bold #ef4444")
+        legend.append("  • Crossed at MID               -> ", style="#cbd5e1")
+        legend.append("· NEUTRAL\n", style="#94a3b8")
+        legend.append(
+            "  • Tags: WHALE (>=$250K prem), SWEEP (>=$50K through NBBO), "
+            "UNUS (Vol > 1.25x OI), 0DTE\n",
+            style="#f59e0b",
+        )
+        legend.append("\nIndex Mapping:\n", style="bold #f8fafc")
+        legend.append(
+            "  • DJI shows live ^DJI spot and routes shares/options tape via DIA (DJI*).\n"
+            "  • SPX -> ^GSPC/SPY, NDX -> ^NDX/QQQ, RUT -> ^RUT/IWM, VIX -> ^VIX/VIXY.\n",
+            style="#94a3b8",
+        )
+        legend.append("\nKeyboard Shortcuts:\n", style="bold #38bdf8")
+        legend.append(
+            "  a      Add ticker(s)        x / d  Remove ticker\n"
+            "  f      Cycle filter         0      Show ALL tickers\n"
+            "  1-9    Focus ticker #1-9    [ / ]  Previous / Next ticker\n"
+            "  s / o  Zoom Shares/Options  p      Pause / Resume live tape\n"
+            "  r      Force refresh now    q      Quit cleanly\n",
+            style="#e2e8f0",
+        )
+
+        with Vertical(id="modal-box", classes="wide"):
+            yield Static("Tapewatch · Order-Flow Legend & Shortcuts", id="modal-title")
+            with VerticalScroll(id="help-body"):
+                yield Static(legend)
+            with Horizontal(id="modal-buttons"):
+                yield Button("Close", variant="primary", id="close-btn")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, _event: Button.Pressed) -> None:
+        self.dismiss(None)

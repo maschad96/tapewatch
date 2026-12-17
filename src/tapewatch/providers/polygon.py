@@ -1,0 +1,229 @@
+"""Optional Massive / Polygon.io SIP Equities + OPRA Options provider.
+
+Activates automatically when MASSIVE_API_KEY or POLYGON_API_KEY is set in the environment.
+Uses header-based Bearer authentication (never puts secrets in URLs or logs).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import time
+from datetime import UTC, date, datetime
+from typing import Any, Literal
+
+import httpx
+
+from tapewatch.classifier import classify_option_print, classify_share_print
+from tapewatch.config import resolve_symbol
+from tapewatch.models import (
+    MarketSession,
+    OptionPrint,
+    ProviderHealth,
+    SharePrint,
+    TickerSnapshot,
+)
+from tapewatch.providers.base import DataProvider
+from tapewatch.providers.yahoo import YahooProvider
+
+
+def _make_id(*parts: object) -> str:
+    return hashlib.sha1("|".join(str(p) for p in parts).encode()).hexdigest()[:16]
+
+
+class PolygonProvider(DataProvider):
+    """Massive / Polygon.io REST tick-level trades & options snapshot provider."""
+
+    name = "polygon"
+
+    def __init__(self, api_key: str) -> None:
+        self._api_key = api_key
+        self._base = "https://api.polygon.io"
+        self._client = httpx.AsyncClient(
+            base_url=self._base,
+            timeout=httpx.Timeout(12.0, connect=6.0),
+            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+        )
+        self._sem = asyncio.Semaphore(5)
+        self._fallback = YahooProvider()
+        self._seen_trade_ids: set[str] = set()
+
+    async def close(self) -> None:
+        await self._client.aclose()
+        await self._fallback.close()
+
+    async def health_check(self, symbols: list[str]) -> ProviderHealth:
+        t0 = time.monotonic()
+        try:
+            r = await self._client.get("/v2/aggs/ticker/SPY/prev")
+            r.raise_for_status()
+            dt = round((time.monotonic() - t0) * 1000.0, 1)
+            return ProviderHealth(
+                provider=self.name,
+                ok=True,
+                latency_ms=dt,
+                message="Massive/Polygon API authenticated and reachable",
+                streaming=True,
+                tickers_checked=len(symbols),
+            )
+        except Exception as exc:
+            dt = round((time.monotonic() - t0) * 1000.0, 1)
+            return ProviderHealth(
+                provider=self.name,
+                ok=False,
+                latency_ms=dt,
+                message=f"Polygon health check failed: {exc}",
+                streaming=False,
+                tickers_checked=0,
+            )
+
+    async def validate_symbol(self, symbol: str) -> tuple[bool, str]:
+        spec = resolve_symbol(symbol)
+        try:
+            r = await self._client.get(f"/v3/reference/tickers/{spec.tape_symbol}")
+            if r.status_code == 200:
+                name = (r.json().get("results") or {}).get("name") or spec.display
+                return True, f"{spec.display} ({name})"
+        except Exception:
+            pass
+        return await self._fallback.validate_symbol(symbol)
+
+    async def fetch_quotes(
+        self,
+        symbols: list[str],
+        existing: dict[str, TickerSnapshot],
+    ) -> tuple[dict[str, TickerSnapshot], list[SharePrint]]:
+        # Use Polygon snapshot for stocks + recent trades when entitled; fall back cleanly on
+        # plan-tier 403s (e.g. Stocks-only or Options-only keys).
+        snaps, fallback_prints = await self._fallback.fetch_quotes(symbols, existing)
+        new_prints: list[SharePrint] = []
+
+        async def _trades_for(sym: str) -> list[SharePrint]:
+            spec = resolve_symbol(sym)
+            async with self._sem:
+                try:
+                    r = await self._client.get(
+                        f"/v3/trades/{spec.tape_symbol}", params={"limit": 12, "order": "desc"}
+                    )
+                    if r.status_code != 200:
+                        return []
+                    rows: list[dict[str, Any]] = r.json().get("results") or []
+                except Exception:
+                    return []
+            snap = snaps.get(spec.display)
+            out: list[SharePrint] = []
+            for row in rows:
+                px = float(row.get("price") or 0.0)
+                sz = int(row.get("size") or 0)
+                ns = int(row.get("sip_timestamp") or 0)
+                if px <= 0 or sz <= 0 or ns <= 0:
+                    continue
+                pid = _make_id("pg", spec.display, ns, px, sz)
+                if pid in self._seen_trade_ids:
+                    continue
+                self._seen_trade_ids.add(pid)
+                out.append(
+                    classify_share_print(
+                        print_id=pid,
+                        symbol=spec.display,
+                        source_symbol=spec.tape_symbol,
+                        timestamp=datetime.fromtimestamp(ns / 1e9, tz=UTC),
+                        price=px,
+                        size=sz,
+                        bid=snap.bid if snap else None,
+                        ask=snap.ask if snap else None,
+                        session=snap.session if snap else MarketSession.REGULAR,
+                        is_live=True,
+                        extra_tags=("SIP",),
+                    )
+                )
+            return out
+
+        batches = await asyncio.gather(*(_trades_for(s) for s in symbols))
+        for b in batches:
+            new_prints.extend(b)
+        return snaps, (new_prints or fallback_prints)
+
+    async def fetch_initial_shares(
+        self,
+        symbols: list[str],
+        snapshots: dict[str, TickerSnapshot],
+    ) -> list[SharePrint]:
+        return await self._fallback.fetch_initial_shares(symbols, snapshots)
+
+    async def fetch_options_tape(
+        self,
+        symbols: list[str],
+        snapshots: dict[str, TickerSnapshot],
+        initial: bool = False,
+    ) -> list[OptionPrint]:
+        async def _opts_for(sym: str) -> list[OptionPrint]:
+            spec = resolve_symbol(sym)
+            async with self._sem:
+                try:
+                    r = await self._client.get(
+                        f"/v3/snapshot/options/{spec.tape_symbol}",
+                        params={"limit": 40},
+                    )
+                    if r.status_code != 200:
+                        return []
+                    rows: list[dict[str, Any]] = r.json().get("results") or []
+                except Exception:
+                    return []
+            out: list[OptionPrint] = []
+            now = datetime.now(UTC)
+            for row in rows:
+                det = row.get("details") or {}
+                day = row.get("day") or {}
+                lt = row.get("last_trade") or {}
+                lq = row.get("last_quote") or {}
+                ua = row.get("underlying_asset") or {}
+                csym = str(det.get("ticker") or "").removeprefix("O:")
+                ctype_raw = str(det.get("contract_type") or "").upper()
+                if ctype_raw not in ("CALL", "PUT") or not csym:
+                    continue
+                ctype: Literal["CALL", "PUT"] = "CALL" if ctype_raw == "CALL" else "PUT"
+                strike = float(det.get("strike_price") or 0.0)
+                exp_s = str(det.get("expiration_date") or "")
+                px = float(lt.get("price") or day.get("close") or 0.0)
+                sz = int(lt.get("size") or day.get("volume") or 0)
+                vol = int(day.get("volume") or sz)
+                oi = int(row.get("open_interest") or 0)
+                if strike <= 0 or not exp_s or px <= 0 or sz <= 0:
+                    continue
+                try:
+                    exp_d = date.fromisoformat(exp_s)
+                except ValueError:
+                    continue
+                ns = int(lt.get("sip_timestamp") or 0)
+                ts = datetime.fromtimestamp(ns / 1e9, tz=UTC) if ns > 0 else now
+                out.append(
+                    classify_option_print(
+                        print_id=_make_id("pgopt", csym, ns, px, sz),
+                        symbol=spec.display,
+                        source_symbol=spec.tape_symbol,
+                        contract_symbol=csym,
+                        contract_type=ctype,
+                        strike=strike,
+                        expiration=exp_d,
+                        timestamp=ts,
+                        price=px,
+                        size=sz,
+                        bid=float(lq["bid"]) if lq.get("bid") is not None else None,
+                        ask=float(lq["ask"]) if lq.get("ask") is not None else None,
+                        volume=vol,
+                        open_interest=oi,
+                        implied_volatility=row.get("implied_volatility"),
+                        underlying_price=float(ua["price"]) if ua.get("price") else None,
+                        today=now.date(),
+                        is_live=True,
+                    )
+                )
+            return out
+
+        batches = await asyncio.gather(*(_opts_for(s) for s in symbols))
+        merged = [p for b in batches for p in b]
+        if merged:
+            merged.sort(key=lambda p: (p.timestamp, p.premium), reverse=True)
+            return merged
+        return await self._fallback.fetch_options_tape(symbols, snapshots, initial=initial)
