@@ -111,7 +111,7 @@ class Settings(BaseSettings):
     options_interval: float = Field(
         default=8.0, ge=2.0, le=120.0, alias="TAPEWATCH_OPTIONS_INTERVAL"
     )
-    max_prints: int = Field(default=400, ge=50, le=5000, alias="TAPEWATCH_MAX_PRINTS")
+    max_prints: int = Field(default=25_000, ge=100, le=200_000, alias="TAPEWATCH_MAX_PRINTS")
     watchlist_path: Path | None = Field(default=None, alias="TAPEWATCH_WATCHLIST_PATH")
     db_path: Path | None = Field(default=None, alias="TAPEWATCH_DB_PATH")
 

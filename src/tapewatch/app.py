@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from datetime import date
 from typing import Literal
 
 from rich.text import Text
@@ -12,7 +13,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, HorizontalScroll, Vertical
 from textual.widgets import Button, DataTable, Footer, Static
 
-from tapewatch.classifier import format_count, format_dollars
+from tapewatch.classifier import format_count, format_dollars, format_trade_count
 from tapewatch.config import Settings, WatchlistStore
 from tapewatch.models import (
     ET,
@@ -45,6 +46,7 @@ FILTER_ORDER: tuple[SentimentFilter, ...] = (
     SentimentFilter.BEARISH,
     SentimentFilter.UNUSUAL,
 )
+TABLE_DISPLAY_LIMIT = 250
 
 
 class TapeWatchApp(App[None]):
@@ -102,10 +104,11 @@ class TapeWatchApp(App[None]):
             self.tickers = self.watchlist_store.load()
 
         self.snapshots: dict[str, TickerSnapshot] = {}
-        self.share_prints: list[SharePrint] = []
-        self.option_prints: list[OptionPrint] = []
+        self._shares_by_sym: dict[str, list[SharePrint]] = {}
+        self._options_by_sym: dict[str, list[OptionPrint]] = {}
         self._share_ids: set[str] = set()
         self._option_ids: set[str] = set()
+        self._active_day: date = resolve_trading_day()
         self._paused_shares: list[SharePrint] = []
         self._paused_options: list[OptionPrint] = []
         self._visible_shares: dict[str, SharePrint] = {}
@@ -125,6 +128,18 @@ class TapeWatchApp(App[None]):
         self.last_error: str = ""
         self._bg_tasks: list[asyncio.Task[None]] = []
 
+    @property
+    def share_prints(self) -> list[SharePrint]:
+        merged = [p for sym in self.tickers for p in self._shares_by_sym.get(sym, ())]
+        merged.sort(key=lambda p: p.timestamp, reverse=True)
+        return merged
+
+    @property
+    def option_prints(self) -> list[OptionPrint]:
+        merged = [p for sym in self.tickers for p in self._options_by_sym.get(sym, ())]
+        merged.sort(key=lambda p: (p.timestamp, p.premium), reverse=True)
+        return merged
+
     def compose(self) -> ComposeResult:
         yield HeaderPulseBar(id="header-bar")
         yield HorizontalScroll(id="watchlist-strip")
@@ -143,9 +158,12 @@ class TapeWatchApp(App[None]):
         self._setup_tables()
         await self._rebuild_watchlist_strip()
 
-        # Hydrate cached prints immediately so UI is populated instantaneously
-        cached_sh = self.storage.load_shares(self.tickers, limit=self.settings.max_prints)
-        cached_op = self.storage.load_options(self.tickers, limit=self.settings.max_prints)
+        # Prune multi-day stale history and hydrate ALL of today's persisted prints per ticker
+        self.storage.prune_older_than(keep_days=3)
+        today_day = resolve_trading_day()
+        self._active_day = today_day
+        cached_sh = self.storage.load_shares(self.tickers, limit=100_000, since_day=today_day)
+        cached_op = self.storage.load_options(self.tickers, limit=100_000, since_day=today_day)
         if cached_sh:
             self._ingest_shares(cached_sh, persist=False)
         if cached_op:
@@ -221,7 +239,20 @@ class TapeWatchApp(App[None]):
             if initial:
                 init_shares = await self.provider.fetch_initial_shares(self.tickers, self.snapshots)
                 if init_shares:
-                    self._ingest_shares(init_shares, persist=True)
+                    live_minutes = {
+                        (p.symbol, int(p.timestamp.timestamp()) // 60)
+                        for sym in self.tickers
+                        for p in self._shares_by_sym.get(sym, ())
+                        if p.is_live
+                    }
+                    if live_minutes:
+                        init_shares = [
+                            p
+                            for p in init_shares
+                            if (p.symbol, int(p.timestamp.timestamp()) // 60) not in live_minutes
+                        ]
+                    if init_shares:
+                        self._ingest_shares(init_shares, persist=True)
 
             if include_options:
                 opt_prints = await self.provider.fetch_options_tape(
@@ -247,6 +278,14 @@ class TapeWatchApp(App[None]):
             ):
                 changed = False
                 if snap is not None and snap.symbol in self.tickers:
+                    prev_snap = self.snapshots.get(snap.symbol)
+                    if prev_snap is not None:
+                        if snap.daily_options is None and prev_snap.daily_options is not None:
+                            snap = snap.model_copy(
+                                update={"daily_options": prev_snap.daily_options}
+                            )
+                        if snap.vwap is None and prev_snap.vwap is not None:
+                            snap = snap.model_copy(update={"vwap": prev_snap.vwap})
                     self.snapshots[snap.symbol] = snap
                     changed = True
                 if pr is not None and pr.symbol in self.tickers:
@@ -261,7 +300,50 @@ class TapeWatchApp(App[None]):
             self.last_error = f"Stream reconnecting: {exc}"
             self._render_header()
 
+    def _roll_trading_day_if_needed(self) -> None:
+        """Reset in-memory day buckets cleanly when the ET trading date advances."""
+        today_day = resolve_trading_day()
+        if today_day > self._active_day:
+            self._active_day = today_day
+            self._shares_by_sym.clear()
+            self._options_by_sym.clear()
+            self._share_ids.clear()
+            self._option_ids.clear()
+            self._paused_shares.clear()
+            self._paused_options.clear()
+
+    def _store_shares_per_symbol(self, prints: list[SharePrint]) -> None:
+        touched: set[str] = set()
+        for p in prints:
+            self._shares_by_sym.setdefault(p.symbol, []).append(p)
+            touched.add(p.symbol)
+        per_sym_cap = self.settings.max_prints
+        for sym in touched:
+            bucket = self._shares_by_sym[sym]
+            bucket.sort(key=lambda p: p.timestamp, reverse=True)
+            if len(bucket) > per_sym_cap:
+                evicted = bucket[per_sym_cap:]
+                self._shares_by_sym[sym] = bucket[:per_sym_cap]
+                for old in evicted:
+                    self._share_ids.discard(old.id)
+
+    def _store_options_per_symbol(self, prints: list[OptionPrint]) -> None:
+        touched: set[str] = set()
+        for p in prints:
+            self._options_by_sym.setdefault(p.symbol, []).append(p)
+            touched.add(p.symbol)
+        per_sym_cap = self.settings.max_prints
+        for sym in touched:
+            bucket = self._options_by_sym[sym]
+            bucket.sort(key=lambda p: (p.timestamp, p.premium), reverse=True)
+            if len(bucket) > per_sym_cap:
+                evicted = bucket[per_sym_cap:]
+                self._options_by_sym[sym] = bucket[:per_sym_cap]
+                for old in evicted:
+                    self._option_ids.discard(old.id)
+
     def _ingest_shares(self, prints: list[SharePrint], *, persist: bool) -> None:
+        self._roll_trading_day_if_needed()
         fresh: list[SharePrint] = []
         for p in prints:
             if p.symbol not in self.tickers or p.id in self._share_ids:
@@ -278,13 +360,10 @@ class TapeWatchApp(App[None]):
             self._paused_shares.extend(fresh)
             return
 
-        self.share_prints.extend(fresh)
-        self.share_prints.sort(key=lambda p: p.timestamp, reverse=True)
-        if len(self.share_prints) > self.settings.max_prints:
-            self.share_prints = self.share_prints[: self.settings.max_prints]
-            self._share_ids = {p.id for p in self.share_prints}
+        self._store_shares_per_symbol(fresh)
 
     def _ingest_options(self, prints: list[OptionPrint], *, persist: bool) -> None:
+        self._roll_trading_day_if_needed()
         fresh: list[OptionPrint] = []
         for p in prints:
             if p.symbol not in self.tickers or p.id in self._option_ids:
@@ -301,13 +380,10 @@ class TapeWatchApp(App[None]):
             self._paused_options.extend(fresh)
             return
 
-        self.option_prints.extend(fresh)
-        self.option_prints.sort(key=lambda p: (p.timestamp, p.premium), reverse=True)
-        if len(self.option_prints) > self.settings.max_prints:
-            self.option_prints = self.option_prints[: self.settings.max_prints]
-            self._option_ids = {p.id for p in self.option_prints}
+        self._store_options_per_symbol(fresh)
 
     def _recompute_flow_metrics(self) -> None:
+        today_day = resolve_trading_day()
         for snap in self.snapshots.values():
             snap.share_bull_dollars = 0.0
             snap.share_bear_dollars = 0.0
@@ -322,46 +398,79 @@ class TapeWatchApp(App[None]):
             snap.top_bull_contract = ""
             snap.top_bear_contract = ""
 
-        for pr in self.share_prints:
-            sh_snap = self.snapshots.get(pr.symbol)
+        for sym, sh_list in self._shares_by_sym.items():
+            sh_snap = self.snapshots.get(sym)
             if sh_snap is None:
                 continue
-            if pr.sentiment.is_bullish:
-                sh_snap.share_bull_dollars += pr.notional
-                sh_snap.share_bull_count += 1
-            elif pr.sentiment.is_bearish:
-                sh_snap.share_bear_dollars += pr.notional
-                sh_snap.share_bear_count += 1
+            day_sh = [p for p in sh_list if p.timestamp.astimezone(ET).date() == today_day]
+            active_sh = day_sh if day_sh else sh_list
+            for pr in active_sh:
+                if pr.sentiment.is_bullish:
+                    sh_snap.share_bull_dollars += pr.notional
+                    sh_snap.share_bull_count += 1
+                elif pr.sentiment.is_bearish:
+                    sh_snap.share_bear_dollars += pr.notional
+                    sh_snap.share_bear_count += 1
 
-        top_bull: dict[str, tuple[float, str]] = {}
-        top_bear: dict[str, tuple[float, str]] = {}
-        for opt in self.option_prints:
-            op_snap = self.snapshots.get(opt.symbol)
+        for sym, op_list in self._options_by_sym.items():
+            op_snap = self.snapshots.get(sym)
             if op_snap is None:
                 continue
-            if opt.contract_type == "CALL":
-                op_snap.option_call_dollars += opt.premium
-            else:
-                op_snap.option_put_dollars += opt.premium
-            if opt.sentiment.is_bullish:
-                op_snap.option_bull_dollars += opt.premium
-                op_snap.option_bull_count += 1
-                prev = top_bull.get(opt.symbol)
-                if prev is None or opt.premium > prev[0]:
-                    top_bull[opt.symbol] = (opt.premium, opt.contract_label)
-            elif opt.sentiment.is_bearish:
-                op_snap.option_bear_dollars += opt.premium
-                op_snap.option_bear_count += 1
-                prev = top_bear.get(opt.symbol)
-                if prev is None or opt.premium > prev[0]:
-                    top_bear[opt.symbol] = (opt.premium, opt.contract_label)
+            day_op = [p for p in op_list if p.timestamp.astimezone(ET).date() == today_day]
+            active_op = day_op if day_op else op_list
+            best_bull: tuple[float, str] | None = None
+            best_bear: tuple[float, str] | None = None
+            for opt in active_op:
+                if opt.contract_type == "CALL":
+                    op_snap.option_call_dollars += opt.premium
+                else:
+                    op_snap.option_put_dollars += opt.premium
+                if opt.sentiment.is_bullish:
+                    op_snap.option_bull_dollars += opt.premium
+                    op_snap.option_bull_count += 1
+                    if best_bull is None or opt.premium > best_bull[0]:
+                        best_bull = (opt.premium, opt.contract_label)
+                elif opt.sentiment.is_bearish:
+                    op_snap.option_bear_dollars += opt.premium
+                    op_snap.option_bear_count += 1
+                    if best_bear is None or opt.premium > best_bear[0]:
+                        best_bear = (opt.premium, opt.contract_label)
+            if best_bull is not None:
+                op_snap.top_bull_contract = best_bull[1]
+            if best_bear is not None:
+                op_snap.top_bear_contract = best_bear[1]
 
-        for sym, (_, lbl) in top_bull.items():
-            if sym in self.snapshots:
-                self.snapshots[sym].top_bull_contract = lbl
-        for sym, (_, lbl) in top_bear.items():
-            if sym in self.snapshots:
-                self.snapshots[sym].top_bear_contract = lbl
+    def _scoped_shares(self) -> list[SharePrint]:
+        if self.active_ticker is not None:
+            return [
+                p
+                for p in self._shares_by_sym.get(self.active_ticker, ())
+                if self._matches_filter(p)
+            ]
+        merged = [
+            p
+            for sym in self.tickers
+            for p in self._shares_by_sym.get(sym, ())
+            if self._matches_filter(p)
+        ]
+        merged.sort(key=lambda p: p.timestamp, reverse=True)
+        return merged
+
+    def _scoped_options(self) -> list[OptionPrint]:
+        if self.active_ticker is not None:
+            return [
+                p
+                for p in self._options_by_sym.get(self.active_ticker, ())
+                if self._matches_filter(p)
+            ]
+        merged = [
+            p
+            for sym in self.tickers
+            for p in self._options_by_sym.get(sym, ())
+            if self._matches_filter(p)
+        ]
+        merged.sort(key=lambda p: (p.timestamp, p.premium), reverse=True)
+        return merged
 
     def _matches_filter(self, item: SharePrint | OptionPrint) -> bool:
         if self.active_ticker is not None and item.symbol != self.active_ticker:
@@ -450,11 +559,13 @@ class TapeWatchApp(App[None]):
 
     def _render_shares_table(self, *, reset_scroll: bool = False) -> None:
         table = self.query_one("#shares-table", DataTable)
-        rows = [p for p in self.share_prints if self._matches_filter(p)][:160]
+        all_rows = self._scoped_shares()
+        rows = all_rows[:TABLE_DISPLAY_LIMIT]
         new_keys = [p.id for p in rows]
 
-        bull_d = sum(p.notional for p in rows if p.sentiment.is_bullish)
-        bear_d = sum(p.notional for p in rows if p.sentiment.is_bearish)
+        # Account for ALL trades of the day in the active scope, not just the displayed table slice
+        bull_d = sum(p.notional for p in all_rows if p.sentiment.is_bullish)
+        bear_d = sum(p.notional for p in all_rows if p.sentiment.is_bearish)
         scope = self.active_ticker or "ALL"
 
         # If user has scrolled down inside Shares Tape, freeze its rows so scrolling never jumps
@@ -483,7 +594,7 @@ class TapeWatchApp(App[None]):
         hdr.append(f"Bull {format_dollars(bull_d)} ", style="#22c55e")
         hdr.append("vs ", style="#64748b")
         hdr.append(f"Bear {format_dollars(bear_d)} ", style="#ef4444")
-        hdr.append(f"({len(rows)} prints)", style="#64748b")
+        hdr.append(f"({format_trade_count(len(all_rows))} prints)", style="#64748b")
         self.query_one("#shares-header", Static).update(hdr)
 
         # Skip rebuilding table completely when visible rows did not change
@@ -561,19 +672,18 @@ class TapeWatchApp(App[None]):
         if fallback_syms:
             put_trades = put_contracts = call_trades = call_contracts = 0
             put_dollars = call_dollars = 0.0
-            for pr in self.option_prints:
-                if pr.symbol not in fallback_syms:
-                    continue
-                if pr.timestamp.astimezone(ET).date() != target_day:
-                    continue
-                if pr.contract_type == "PUT":
-                    put_trades += 1
-                    put_contracts += pr.size
-                    put_dollars += pr.premium
-                else:
-                    call_trades += 1
-                    call_contracts += pr.size
-                    call_dollars += pr.premium
+            for sym in fallback_syms:
+                for pr in self._options_by_sym.get(sym, ()):
+                    if pr.timestamp.astimezone(ET).date() != target_day:
+                        continue
+                    if pr.contract_type == "PUT":
+                        put_trades += 1
+                        put_contracts += pr.size
+                        put_dollars += pr.premium
+                    else:
+                        call_trades += 1
+                        call_contracts += pr.size
+                        call_dollars += pr.premium
             summaries.append(
                 DailyOptionsSummary(
                     trading_day=target_day,
@@ -590,11 +700,13 @@ class TapeWatchApp(App[None]):
 
     def _render_options_table(self, *, reset_scroll: bool = False) -> None:
         table = self.query_one("#options-table", DataTable)
-        rows = [p for p in self.option_prints if self._matches_filter(p)][:160]
+        all_rows = self._scoped_options()
+        rows = all_rows[:TABLE_DISPLAY_LIMIT]
         new_keys = [p.id for p in rows]
 
-        bull_d = sum(p.premium for p in rows if p.sentiment.is_bullish)
-        bear_d = sum(p.premium for p in rows if p.sentiment.is_bearish)
+        # Account for ALL option prints of the day in scope, not just the visible slice
+        bull_d = sum(p.premium for p in all_rows if p.sentiment.is_bullish)
+        bear_d = sum(p.premium for p in all_rows if p.sentiment.is_bearish)
         scope = self.active_ticker or "ALL"
 
         # Always keep the Current Trading Day Puts vs Calls bar live even while scrolling!
@@ -627,7 +739,7 @@ class TapeWatchApp(App[None]):
         hdr.append(f"Bull {format_dollars(bull_d)} ", style="#22c55e")
         hdr.append("vs ", style="#64748b")
         hdr.append(f"Bear {format_dollars(bear_d)} ", style="#ef4444")
-        hdr.append(f"({len(rows)} prints)", style="#64748b")
+        hdr.append(f"({format_trade_count(len(all_rows))} prints)", style="#64748b")
         self.query_one("#options-header", Static).update(hdr)
 
         # Skip rebuilding table completely when visible rows did not change
@@ -778,10 +890,10 @@ class TapeWatchApp(App[None]):
         if self.active_ticker == symbol:
             self.active_ticker = None
         self.snapshots.pop(symbol, None)
-        self.share_prints = [p for p in self.share_prints if p.symbol != symbol]
-        self.option_prints = [p for p in self.option_prints if p.symbol != symbol]
-        self._share_ids = {p.id for p in self.share_prints}
-        self._option_ids = {p.id for p in self.option_prints}
+        for old_sh in self._shares_by_sym.pop(symbol, ()):
+            self._share_ids.discard(old_sh.id)
+        for old_op in self._options_by_sym.pop(symbol, ()):
+            self._option_ids.discard(old_op.id)
         self.storage.purge_symbol(symbol)
         await self._rebuild_watchlist_strip()
         self._recompute_flow_metrics()
@@ -802,13 +914,9 @@ class TapeWatchApp(App[None]):
             queued_sh, self._paused_shares = self._paused_shares, []
             queued_op, self._paused_options = self._paused_options, []
             if queued_sh:
-                self.share_prints.extend(queued_sh)
-                self.share_prints.sort(key=lambda p: p.timestamp, reverse=True)
-                self.share_prints = self.share_prints[: self.settings.max_prints]
+                self._store_shares_per_symbol(queued_sh)
             if queued_op:
-                self.option_prints.extend(queued_op)
-                self.option_prints.sort(key=lambda p: (p.timestamp, p.premium), reverse=True)
-                self.option_prints = self.option_prints[: self.settings.max_prints]
+                self._store_options_per_symbol(queued_op)
             self._recompute_flow_metrics()
         self._render_all()
 

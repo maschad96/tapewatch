@@ -139,7 +139,7 @@ class YahooProvider(DataProvider):
         self._crumb: str | None = None
         self._crumb_at: float = 0.0
         self._crumb_lock = asyncio.Lock()
-        self._sem = asyncio.Semaphore(4)
+        self._sem = asyncio.Semaphore(6)
         self._load_cached_session()
 
         # Live delta trackers
@@ -500,9 +500,10 @@ class YahooProvider(DataProvider):
             if snap is not None and v_sum > 0:
                 snap.vwap = round(pv_sum / v_sum, 4)
 
-            # Take the most recent 22 active 1m tape prints per ticker for immediate tape context
+            # Backfill ALL 1m bars of the current trading session (from open/pre-market to now)
+            # so every watched ticker accounts for the full day, not just the last 22 minutes.
             source_bars = valid_bars if valid_bars else pre_price_bars
-            tail = source_bars[-22:]
+            tail = source_bars
             prints: list[SharePrint] = []
             prev_c: float | None = None
             for ts, op, cl, vol_i in tail:
@@ -607,7 +608,8 @@ class YahooProvider(DataProvider):
             already_seeded = spec.tape_symbol in self._seeded_opt_symbols
             do_backfill = initial or not already_seeded
             out_prints: list[OptionPrint] = []
-            candidates: list[tuple[int, float, OptionPrint]] = []
+            today_candidates: list[tuple[int, float, OptionPrint]] = []
+            prior_candidates: list[tuple[int, float, OptionPrint]] = []
 
             for opt_set in option_sets:
                 exp_ts = int(opt_set.get("expirationDate") or 0)
@@ -629,10 +631,14 @@ class YahooProvider(DataProvider):
                         if not csym or vol <= 0 or last_px is None or strike is None:
                             continue
 
+                        trade_day = (
+                            datetime.fromtimestamp(trade_ts, tz=ET).date()
+                            if trade_ts > 0
+                            else None
+                        )
                         # Record every active contract into the strict current-trading-day ledger
-                        # BEFORE tape backfill thresholds filter down to top highlights.
-                        if trade_ts > 0:
-                            trade_day = datetime.fromtimestamp(trade_ts, tz=ET).date()
+                        # BEFORE any table backfill selection runs.
+                        if trade_day is not None:
                             self._day_ledger.record_contract(
                                 symbol=spec.display,
                                 contract_symbol=csym,
@@ -681,11 +687,7 @@ class YahooProvider(DataProvider):
                             )
                             out_prints.append(pr)
                         elif do_backfill:
-                            # Keep liquid, relevant contracts near spot or high volume
-                            if spot > 0 and abs(strike - spot) / spot > 0.35 and vol < 500:
-                                continue
-                            if vol < 25 and (vol * last_px * 100.0) < 10_000.0:
-                                continue
+                            is_today_trade = trade_day == trading_day
                             # During pre-market, Yahoo resets/gaps option bid/ask for the new day
                             # while lastPrice is still from the prior session; avoid misclassifying
                             # prior-day fills against a next-session indicative quote.
@@ -696,12 +698,21 @@ class YahooProvider(DataProvider):
                                 sym_snap is not None and sym_snap.session == MarketSession.PRE
                             )
                             if (
-                                trade_ts > 0
-                                and datetime.fromtimestamp(trade_ts, tz=ET).date() < trading_day
+                                trade_day is not None
+                                and trade_day < trading_day
                                 and is_pre_session
                             ):
                                 hist_bid = None
                                 hist_ask = None
+
+                            # Keep ALL contracts that traded today (including smaller tickers like
+                            # XTND / ONDS); only apply liquidity filters to prior-day context.
+                            if not is_today_trade:
+                                if spot > 0 and abs(strike - spot) / spot > 0.35 and vol < 500:
+                                    continue
+                                if vol < 10 and (vol * last_px * 100.0) < 2_500.0:
+                                    continue
+
                             pr = classify_option_print(
                                 print_id=_make_id("opt", csym, trade_ts, vol),
                                 symbol=spec.display,
@@ -722,21 +733,40 @@ class YahooProvider(DataProvider):
                                 today=now.date(),
                                 is_live=False,
                             )
-                            candidates.append((trade_ts, pr.premium, pr))
+                            if is_today_trade:
+                                today_candidates.append((trade_ts, pr.premium, pr))
+                            else:
+                                prior_candidates.append((trade_ts, pr.premium, pr))
 
             snap = snapshots.get(spec.display)
             if snap is not None:
                 snap.daily_options = self._day_ledger.summary_for(spec.display, trading_day)
 
             self._seeded_opt_symbols.add(spec.tape_symbol)
-            if do_backfill and candidates:
-                # Blend the most recent prints and highest-premium unusual flow per ticker
-                by_recent = sorted(candidates, key=lambda x: (x[0], x[1]), reverse=True)[:10]
-                by_prem = sorted(candidates, key=lambda x: x[1], reverse=True)[:8]
-                picked: dict[str, OptionPrint] = {}
-                for _, _, pr in by_recent + by_prem:
-                    picked[pr.id] = pr
-                out_prints.extend(picked.values())
+            if do_backfill:
+                if today_candidates:
+                    # Include all contracts traded today (up to 300 most active/recent per ticker
+                    # for mega-chains; smaller tickers get 100% of their daily contracts).
+                    if len(today_candidates) <= 300:
+                        out_prints.extend(pr for _, _, pr in today_candidates)
+                    else:
+                        by_recent = sorted(
+                            today_candidates, key=lambda x: (x[0], x[1]), reverse=True
+                        )[:200]
+                        by_prem = sorted(today_candidates, key=lambda x: x[1], reverse=True)[:120]
+                        picked: dict[str, OptionPrint] = {}
+                        for _, _, pr in by_recent + by_prem:
+                            picked[pr.id] = pr
+                        out_prints.extend(picked.values())
+                elif prior_candidates:
+                    by_recent = sorted(
+                        prior_candidates, key=lambda x: (x[0], x[1]), reverse=True
+                    )[:20]
+                    by_prem = sorted(prior_candidates, key=lambda x: x[1], reverse=True)[:12]
+                    picked_prior: dict[str, OptionPrint] = {}
+                    for _, _, pr in by_recent + by_prem:
+                        picked_prior[pr.id] = pr
+                    out_prints.extend(picked_prior.values())
 
             return out_prints
 

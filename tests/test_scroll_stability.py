@@ -137,3 +137,131 @@ async def test_scrolling_is_never_yanked_when_new_prints_arrive(tmp_path: Path) 
         assert op_table.scroll_y == 0
         assert op_table.row_count == 70
         assert app._options_scroll_held is False
+
+
+@pytest.mark.asyncio
+async def test_unselected_ticker_is_never_evicted_by_high_volume_tickers(tmp_path: Path) -> None:
+    """High-volume SPY bursts must never evict earlier day prints of quiet tickers like XTND."""
+    settings = Settings(
+        TAPEWATCH_WATCHLIST_PATH=tmp_path / "watchlist.json",
+        TAPEWATCH_DB_PATH=tmp_path / "tape.db",
+    )
+    app = TapeWatchApp(
+        settings=settings,
+        provider=YahooProvider(),
+        tickers_override=["SPY", "XTND"],
+        enable_background_tasks=False,
+    )
+
+    today = datetime.now(UTC)
+    async with app.run_test(size=(168, 44)) as pilot:
+        app.snapshots["SPY"] = TickerSnapshot(
+            symbol="SPY", spot_symbol="SPY", tape_symbol="SPY", price=700.0
+        )
+        app.snapshots["XTND"] = TickerSnapshot(
+            symbol="XTND", spot_symbol="XTND", tape_symbol="XTND", price=2.65
+        )
+
+        # Ingest morning XTND prints while user has SPY focused (active_ticker="SPY")
+        app.active_ticker = "SPY"
+        xtnd_sh = [
+            classify_share_print(
+                print_id=f"xtnd-sh-{i}",
+                symbol="XTND",
+                source_symbol="XTND",
+                timestamp=today - timedelta(minutes=120 - i),
+                price=2.65,
+                size=1000,
+                bid=2.60,
+                ask=2.65,
+                session=MarketSession.REGULAR,
+                is_live=True,
+            )
+            for i in range(15)
+        ]
+        xtnd_op = [
+            classify_option_print(
+                print_id=f"xtnd-op-{i}",
+                symbol="XTND",
+                source_symbol="XTND",
+                contract_symbol=f"XTND261218C0000{i + 1:04d}",
+                contract_type="CALL",
+                strike=3.0,
+                expiration=today.date() + timedelta(days=1),
+                timestamp=today - timedelta(minutes=90 - i),
+                price=0.50,
+                size=100,
+                bid=0.45,
+                ask=0.50,
+                volume=100,
+                open_interest=50,
+                today=today.date(),
+                is_live=True,
+            )
+            for i in range(8)
+        ]
+        app._ingest_shares(xtnd_sh, persist=True)
+        app._ingest_options(xtnd_op, persist=True)
+
+        # Now flood 600 SPY share prints and 600 SPY option prints (more than old 400 global cap!)
+        spy_sh = [
+            classify_share_print(
+                print_id=f"spy-sh-{i}",
+                symbol="SPY",
+                source_symbol="SPY",
+                timestamp=today - timedelta(seconds=600 - i),
+                price=700.0,
+                size=100,
+                bid=699.99,
+                ask=700.0,
+                session=MarketSession.REGULAR,
+                is_live=True,
+            )
+            for i in range(600)
+        ]
+        spy_op = [
+            classify_option_print(
+                print_id=f"spy-op-{i}",
+                symbol="SPY",
+                source_symbol="SPY",
+                contract_symbol=f"SPY261218C0070{i % 50:04d}",
+                contract_type="CALL",
+                strike=700.0,
+                expiration=today.date() + timedelta(days=1),
+                timestamp=today - timedelta(seconds=600 - i),
+                price=2.0,
+                size=10,
+                bid=1.95,
+                ask=2.0,
+                volume=500,
+                open_interest=100,
+                today=today.date(),
+                is_live=True,
+            )
+            for i in range(600)
+        ]
+        app._ingest_shares(spy_sh, persist=True)
+        app._ingest_options(spy_op, persist=True)
+        app._recompute_flow_metrics()
+        app._render_all(reset_scroll=True)
+        await pilot.pause(0.1)
+
+        # ALL 600 SPY prints must be accounted for in header & snapshot (not truncated at 250!)
+        assert app.snapshots["SPY"].share_bull_count == 600
+        assert app.snapshots["SPY"].option_bull_count == 600
+        assert "(600 prints)" in str(app.query_one("#shares-header", Static).render())
+
+        # Now switch focus to XTND (hotkey 2) -> ALL 15 morning share & 8 option prints intact!
+        await pilot.press("2")
+        await pilot.pause(0.1)
+        assert app.active_ticker == "XTND"
+        assert app.query_one("#shares-table", DataTable).row_count == 15
+        assert app.query_one("#options-table", DataTable).row_count == 8
+        assert app.snapshots["XTND"].share_bull_count == 15
+        assert app.snapshots["XTND"].option_bull_count == 8
+
+        # And SQLite tape.db STILL retains every single XTND and SPY print of the day!
+        reloaded_xtnd_sh = app.storage.load_shares(["XTND"])
+        reloaded_xtnd_op = app.storage.load_options(["XTND"])
+        assert len(reloaded_xtnd_sh) == 15
+        assert len(reloaded_xtnd_op) == 8

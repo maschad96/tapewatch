@@ -1,17 +1,18 @@
-"""SQLite WAL ring-buffer persistence for recent shares and options tape prints."""
+"""SQLite WAL persistence for full current trading day shares and options tape prints."""
 
 from __future__ import annotations
 
 import sqlite3
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
-from tapewatch.models import OptionPrint, SharePrint
+from tapewatch.models import ET, OptionPrint, SharePrint
 
 
 class TapeStorage:
-    """Lightweight SQLite store that preserves recent tape prints across restarts."""
+    """SQLite store preserving all current trading day prints per symbol across restarts."""
 
-    def __init__(self, path: Path, max_per_table: int = 1000) -> None:
+    def __init__(self, path: Path, max_per_table: int = 200_000) -> None:
         self.path = path
         self.max_per_table = max_per_table
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -49,6 +50,13 @@ class TapeStorage:
         )
         self._conn.commit()
 
+    def prune_older_than(self, keep_days: int = 3) -> None:
+        """Delete stale prints older than ``keep_days`` days without touching today's tape."""
+        cutoff = (datetime.now(UTC) - timedelta(days=keep_days)).isoformat()
+        with self._conn:
+            self._conn.execute("DELETE FROM share_prints WHERE ts < ?", (cutoff,))
+            self._conn.execute("DELETE FROM option_prints WHERE ts < ?", (cutoff,))
+
     def save_shares(self, prints: list[SharePrint]) -> None:
         if not prints:
             return
@@ -57,14 +65,6 @@ class TapeStorage:
             self._conn.executemany(
                 "INSERT OR REPLACE INTO share_prints (id, symbol, ts, payload) VALUES (?, ?, ?, ?)",
                 rows,
-            )
-            self._conn.execute(
-                """
-                DELETE FROM share_prints WHERE id NOT IN (
-                    SELECT id FROM share_prints ORDER BY ts DESC LIMIT ?
-                )
-                """,
-                (self.max_per_table,),
             )
 
     def save_options(self, prints: list[OptionPrint]) -> None:
@@ -77,27 +77,29 @@ class TapeStorage:
                 "VALUES (?, ?, ?, ?)",
                 rows,
             )
-            self._conn.execute(
-                """
-                DELETE FROM option_prints WHERE id NOT IN (
-                    SELECT id FROM option_prints ORDER BY ts DESC LIMIT ?
-                )
-                """,
-                (self.max_per_table,),
-            )
 
-    def load_shares(self, symbols: list[str] | None = None, limit: int = 300) -> list[SharePrint]:
+    def load_shares(
+        self,
+        symbols: list[str] | None = None,
+        limit: int = 50_000,
+        since_day: date | None = None,
+    ) -> list[SharePrint]:
+        clauses: list[str] = []
+        params: list[object] = []
         if symbols:
             placeholders = ",".join("?" for _ in symbols)
-            cur = self._conn.execute(
-                f"SELECT payload FROM share_prints WHERE symbol IN ({placeholders}) "
-                "ORDER BY ts DESC LIMIT ?",
-                (*symbols, limit),
-            )
-        else:
-            cur = self._conn.execute(
-                "SELECT payload FROM share_prints ORDER BY ts DESC LIMIT ?", (limit,)
-            )
+            clauses.append(f"symbol IN ({placeholders})")
+            params.extend(symbols)
+        if since_day is not None:
+            start_utc = datetime.combine(since_day, time.min, tzinfo=ET).astimezone(UTC).isoformat()
+            clauses.append("ts >= ?")
+            params.append(start_utc)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        params.append(limit)
+        cur = self._conn.execute(
+            f"SELECT payload FROM share_prints {where}ORDER BY ts DESC LIMIT ?",
+            tuple(params),
+        )
         out: list[SharePrint] = []
         for (payload,) in cur.fetchall():
             try:
@@ -106,18 +108,28 @@ class TapeStorage:
                 continue
         return out
 
-    def load_options(self, symbols: list[str] | None = None, limit: int = 300) -> list[OptionPrint]:
+    def load_options(
+        self,
+        symbols: list[str] | None = None,
+        limit: int = 50_000,
+        since_day: date | None = None,
+    ) -> list[OptionPrint]:
+        clauses: list[str] = []
+        params: list[object] = []
         if symbols:
             placeholders = ",".join("?" for _ in symbols)
-            cur = self._conn.execute(
-                f"SELECT payload FROM option_prints WHERE symbol IN ({placeholders}) "
-                "ORDER BY ts DESC LIMIT ?",
-                (*symbols, limit),
-            )
-        else:
-            cur = self._conn.execute(
-                "SELECT payload FROM option_prints ORDER BY ts DESC LIMIT ?", (limit,)
-            )
+            clauses.append(f"symbol IN ({placeholders})")
+            params.extend(symbols)
+        if since_day is not None:
+            start_utc = datetime.combine(since_day, time.min, tzinfo=ET).astimezone(UTC).isoformat()
+            clauses.append("ts >= ?")
+            params.append(start_utc)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        params.append(limit)
+        cur = self._conn.execute(
+            f"SELECT payload FROM option_prints {where}ORDER BY ts DESC LIMIT ?",
+            tuple(params),
+        )
         out: list[OptionPrint] = []
         for (payload,) in cur.fetchall():
             try:
