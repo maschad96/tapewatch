@@ -17,11 +17,14 @@ import httpx
 from tapewatch.classifier import classify_option_print, classify_share_print
 from tapewatch.config import resolve_symbol
 from tapewatch.models import (
+    ET,
+    DailyOptionsLedger,
     MarketSession,
     OptionPrint,
     ProviderHealth,
     SharePrint,
     TickerSnapshot,
+    resolve_trading_day,
 )
 from tapewatch.providers.base import DataProvider
 from tapewatch.providers.yahoo import YahooProvider
@@ -47,6 +50,7 @@ class PolygonProvider(DataProvider):
         self._sem = asyncio.Semaphore(5)
         self._fallback = YahooProvider()
         self._seen_trade_ids: set[str] = set()
+        self._day_ledger = DailyOptionsLedger()
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -163,7 +167,7 @@ class PolygonProvider(DataProvider):
                 try:
                     r = await self._client.get(
                         f"/v3/snapshot/options/{spec.tape_symbol}",
-                        params={"limit": 40},
+                        params={"limit": 100},
                     )
                     if r.status_code != 200:
                         return []
@@ -172,6 +176,7 @@ class PolygonProvider(DataProvider):
                     return []
             out: list[OptionPrint] = []
             now = datetime.now(UTC)
+            trading_day = resolve_trading_day(now)
             for row in rows:
                 det = row.get("details") or {}
                 day = row.get("day") or {}
@@ -188,6 +193,8 @@ class PolygonProvider(DataProvider):
                 px = float(lt.get("price") or day.get("close") or 0.0)
                 sz = int(lt.get("size") or day.get("volume") or 0)
                 vol = int(day.get("volume") or sz)
+                vwap_raw = day.get("vwap")
+                vwap = float(vwap_raw) if vwap_raw and float(vwap_raw) > 0 else None
                 oi = int(row.get("open_interest") or 0)
                 if strike <= 0 or not exp_s or px <= 0 or sz <= 0:
                     continue
@@ -197,6 +204,17 @@ class PolygonProvider(DataProvider):
                     continue
                 ns = int(lt.get("sip_timestamp") or 0)
                 ts = datetime.fromtimestamp(ns / 1e9, tz=UTC) if ns > 0 else now
+                if vol > 0:
+                    self._day_ledger.record_contract(
+                        symbol=spec.display,
+                        contract_symbol=csym,
+                        contract_type=ctype,
+                        trade_day=ts.astimezone(ET).date(),
+                        trading_day=trading_day,
+                        volume=vol,
+                        price=px,
+                        vwap=vwap,
+                    )
                 out.append(
                     classify_option_print(
                         print_id=_make_id("pgopt", csym, ns, px, sz),
@@ -219,6 +237,9 @@ class PolygonProvider(DataProvider):
                         is_live=True,
                     )
                 )
+            snap = snapshots.get(spec.display)
+            if snap is not None and rows:
+                snap.daily_options = self._day_ledger.summary_for(spec.display, trading_day)
             return out
 
         batches = await asyncio.gather(*(_opts_for(s) for s in symbols))

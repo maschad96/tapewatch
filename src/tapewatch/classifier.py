@@ -304,3 +304,12 @@ def format_count(n: int) -> str:
     if n >= 1_000:
         return f"{n / 1_000:.1f}K"
     return str(n)
+
+
+def format_trade_count(n: int) -> str:
+    """Human-friendly trade count (600 -> '600', 2101 -> '2,101', 125400 -> '125.4K')."""
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 100_000:
+        return f"{n / 1_000:.1f}K"
+    return f"{n:,}"

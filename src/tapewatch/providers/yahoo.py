@@ -22,11 +22,14 @@ import websockets
 from tapewatch.classifier import classify_option_print, classify_share_print
 from tapewatch.config import SymbolSpec, resolve_symbol
 from tapewatch.models import (
+    ET,
+    DailyOptionsLedger,
     MarketSession,
     OptionPrint,
     ProviderHealth,
     SharePrint,
     TickerSnapshot,
+    resolve_trading_day,
 )
 from tapewatch.providers.base import DataProvider
 
@@ -144,6 +147,7 @@ class YahooProvider(DataProvider):
         self._prev_share_price: dict[str, float] = {}
         self._prev_opt_vol: dict[str, int] = {}
         self._seeded_opt_symbols: set[str] = set()
+        self._day_ledger = DailyOptionsLedger()
         self._ws_connected: bool = False
 
     @property
@@ -430,30 +434,37 @@ class YahooProvider(DataProvider):
             reg_start = int(reg.get("start") or 0)
             reg_end = int(reg.get("end") or 0)
 
-            # Compute session VWAP over regular+extended valid bars
+            # Compute session VWAP over regular+extended valid bars with volume
             pv_sum = 0.0
             v_sum = 0
             valid_bars: list[tuple[int, float, float, int]] = []
+            pre_price_bars: list[tuple[int, float, float, int]] = []
             for ts, o, h, lo, c, v in zip(
                 timestamps, opens, highs, lows, closes, volumes, strict=False
             ):
-                if c is None or v is None or c <= 0 or v <= 0:
+                if c is None or c <= 0:
                     continue
                 hi = float(h) if h else float(c)
                 lw = float(lo) if lo else float(c)
                 op = float(o) if o else float(c)
                 cl = float(c)
-                vol_i = int(v)
-                pv_sum += ((hi + lw + cl) / 3.0) * vol_i
-                v_sum += vol_i
-                valid_bars.append((int(ts), op, cl, vol_i))
+                vol_i = int(v) if v is not None else 0
+                if vol_i > 0:
+                    pv_sum += ((hi + lw + cl) / 3.0) * vol_i
+                    v_sum += vol_i
+                    valid_bars.append((int(ts), op, cl, vol_i))
+                else:
+                    # Yahoo reports volume=0 on extended-hours 1m bars; retain price ticks
+                    # as a pre-market fallback when regular-session volume hasn't started yet.
+                    pre_price_bars.append((int(ts), op, cl, 1))
 
             snap = snapshots.get(spec.display)
             if snap is not None and v_sum > 0:
                 snap.vwap = round(pv_sum / v_sum, 4)
 
             # Take the most recent 22 active 1m tape prints per ticker for immediate tape context
-            tail = valid_bars[-22:]
+            source_bars = valid_bars if valid_bars else pre_price_bars
+            tail = source_bars[-22:]
             prints: list[SharePrint] = []
             prev_c: float | None = None
             for ts, op, cl, vol_i in tail:
@@ -524,24 +535,36 @@ class YahooProvider(DataProvider):
                 or (snapshots[spec.display].price if spec.display in snapshots else 0.0)
                 or 0.0
             )
+            reg_ts = int(quote.get("regularMarketTime") or 0)
+            reg_day = datetime.fromtimestamp(reg_ts, tz=ET).date() if reg_ts > 0 else None
+            trading_day = resolve_trading_day(now, reg_day)
+            prev_session_day = reg_day if (reg_day is not None and reg_day < trading_day) else None
+
             option_sets = list(res.get("options") or [])
             exp_dates: list[int] = res.get("expirationDates") or []
 
-            # Also grab the second near-term expiry if available so weekly/0DTE + next-week flow
-            # are both visible on the tape.
+            # Fetch up to 4 near-term expirations concurrently (0DTE / weekly / next-week / monthly)
+            # so current trading day Put vs Call totals capture the bulk of daily option flow.
             if len(exp_dates) > 1:
-                async with self._sem:
-                    try:
-                        encoded = urllib.parse.quote(spec.tape_symbol, safe="")
-                        d2 = await self._get_json(
-                            f"https://query2.finance.yahoo.com/v7/finance/options/{encoded}",
-                            {"date": str(exp_dates[1])},
-                        )
-                        r2 = d2.get("optionChain", {}).get("result") or []
-                        if r2 and r2[0].get("options"):
-                            option_sets.extend(r2[0]["options"])
-                    except Exception:
-                        pass
+                encoded = urllib.parse.quote(spec.tape_symbol, safe="")
+
+                async def _fetch_exp(exp_ts_val: int) -> list[dict[str, Any]]:
+                    async with self._sem:
+                        try:
+                            d_exp = await self._get_json(
+                                f"https://query2.finance.yahoo.com/v7/finance/options/{encoded}",
+                                {"date": str(exp_ts_val)},
+                            )
+                            r_exp = d_exp.get("optionChain", {}).get("result") or []
+                            if r_exp and r_exp[0].get("options"):
+                                return list(r_exp[0]["options"])
+                        except Exception:
+                            pass
+                        return []
+
+                extra_sets = await asyncio.gather(*(_fetch_exp(e) for e in exp_dates[1:4]))
+                for extra in extra_sets:
+                    option_sets.extend(extra)
 
             already_seeded = spec.tape_symbol in self._seeded_opt_symbols
             do_backfill = initial or not already_seeded
@@ -567,6 +590,22 @@ class YahooProvider(DataProvider):
                         trade_ts = int(c.get("lastTradeDate") or 0)
                         if not csym or vol <= 0 or last_px is None or strike is None:
                             continue
+
+                        # Record every active contract into the strict current-trading-day ledger
+                        # BEFORE tape backfill thresholds filter down to top highlights.
+                        if trade_ts > 0:
+                            trade_day = datetime.fromtimestamp(trade_ts, tz=ET).date()
+                            self._day_ledger.record_contract(
+                                symbol=spec.display,
+                                contract_symbol=csym,
+                                contract_type=ctype,
+                                trade_day=trade_day,
+                                trading_day=trading_day,
+                                volume=vol,
+                                price=last_px,
+                                prev_session_day=prev_session_day,
+                            )
+
                         if trade_ts < fresh_cutoff:
                             continue
 
@@ -609,6 +648,22 @@ class YahooProvider(DataProvider):
                                 continue
                             if vol < 25 and (vol * last_px * 100.0) < 10_000.0:
                                 continue
+                            # During pre-market, Yahoo resets/gaps option bid/ask for the new day
+                            # while lastPrice is still from the prior session; avoid misclassifying
+                            # prior-day fills against a next-session indicative quote.
+                            hist_bid = bid
+                            hist_ask = ask
+                            sym_snap = snapshots.get(spec.display)
+                            is_pre_session = (
+                                sym_snap is not None and sym_snap.session == MarketSession.PRE
+                            )
+                            if (
+                                trade_ts > 0
+                                and datetime.fromtimestamp(trade_ts, tz=ET).date() < trading_day
+                                and is_pre_session
+                            ):
+                                hist_bid = None
+                                hist_ask = None
                             pr = classify_option_print(
                                 print_id=_make_id("opt", csym, trade_ts, vol),
                                 symbol=spec.display,
@@ -620,8 +675,8 @@ class YahooProvider(DataProvider):
                                 timestamp=datetime.fromtimestamp(trade_ts, tz=UTC),
                                 price=last_px,
                                 size=vol,
-                                bid=bid,
-                                ask=ask,
+                                bid=hist_bid,
+                                ask=hist_ask,
                                 volume=vol,
                                 open_interest=oi,
                                 implied_volatility=iv,
@@ -630,6 +685,10 @@ class YahooProvider(DataProvider):
                                 is_live=False,
                             )
                             candidates.append((trade_ts, pr.premium, pr))
+
+            snap = snapshots.get(spec.display)
+            if snap is not None:
+                snap.daily_options = self._day_ledger.summary_for(spec.display, trading_day)
 
             self._seeded_opt_symbols.add(spec.tape_symbol)
             if do_backfill and candidates:

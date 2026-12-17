@@ -14,9 +14,10 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, OptionList, Static
 from textual.widgets.option_list import Option
 
-from tapewatch.classifier import format_dollars
+from tapewatch.classifier import format_count, format_dollars, format_trade_count
 from tapewatch.config import parse_ticker_input
 from tapewatch.models import (
+    DailyOptionsSummary,
     MarketSession,
     OptionPrint,
     Sentiment,
@@ -51,6 +52,51 @@ def format_et_time(ts: datetime, include_date: bool = False) -> str:
     if include_date:
         return local.strftime("%m/%d %H:%M")
     return local.strftime("%H:%M:%S")
+
+
+def render_daily_puts_calls(summary: DailyOptionsSummary) -> Text:
+    """Render a compact, high-contrast current-trading-day Puts vs Calls line."""
+    day_lbl = summary.trading_day.strftime("%m/%d")
+    t = Text()
+    if summary.has_current_day_flow:
+        put_unit = "trade" if summary.put_trades == 1 else "trades"
+        call_unit = "trade" if summary.call_trades == 1 else "trades"
+        puts_lead = summary.put_dollars > summary.call_dollars
+        calls_lead = summary.call_dollars > summary.put_dollars
+
+        t.append(f"DAY {day_lbl}  ", style="bold #94a3b8")
+        t.append("Puts: ", style="bold #e879f9")
+        t.append(f"{format_trade_count(summary.put_trades)} {put_unit} ", style="#e2e8f0")
+        t.append(
+            format_dollars(summary.put_dollars),
+            style="bold #f87171" if puts_lead else "bold #e879f9",
+        )
+        t.append("  vs  ", style="#64748b")
+        t.append("Calls: ", style="bold #38bdf8")
+        t.append(f"{format_trade_count(summary.call_trades)} {call_unit} ", style="#e2e8f0")
+        t.append(
+            format_dollars(summary.call_dollars),
+            style="bold #22c55e" if calls_lead else "bold #38bdf8",
+        )
+        return t
+
+    # Pre-market / before options open on current trading day (compact <=72 chars for split pane)
+    t.append(f"{day_lbl} PRE ", style="bold #f59e0b")
+    t.append("Puts: ", style="#e879f9")
+    t.append("0 $0", style="#94a3b8")
+    t.append(" vs ", style="#64748b")
+    t.append("Calls: ", style="#38bdf8")
+    t.append("0 $0", style="#94a3b8")
+    if summary.has_prev_day_flow and summary.prev_day is not None:
+        prev_lbl = summary.prev_day.strftime("%m/%d")
+        t.append(
+            f" · {prev_lbl}: P {format_count(summary.prev_put_trades)} "
+            f"{format_dollars(summary.prev_put_dollars)} / "
+            f"C {format_count(summary.prev_call_trades)} "
+            f"{format_dollars(summary.prev_call_dollars)}",
+            style="#64748b",
+        )
+    return t
 
 
 class HeaderPulseBar(Static):
@@ -260,28 +306,47 @@ class SentimentInspector(Static):
             t.append("[" + " ".join(pr.tags) + "]", style="bold #f59e0b")
         t.append(f"\nWhy: {pr.reason}", style="#cbd5e1")
         if snap:
-            calls_d = format_dollars(snap.option_call_dollars)
-            puts_d = format_dollars(snap.option_put_dollars)
-            t.append(
-                f"  |  Ticker Opts Bull {format_dollars(snap.option_bull_dollars)} vs "
-                f"Bear {format_dollars(snap.option_bear_dollars)}  "
-                f"(Calls {calls_d} / Puts {puts_d})",
-                style="#94a3b8",
-            )
+            if snap.daily_options is not None and snap.daily_options.has_current_day_flow:
+                d = snap.daily_options
+                day_lbl = d.trading_day.strftime("%m/%d")
+                t.append(
+                    f"  |  Day {day_lbl}: Puts {format_trade_count(d.put_trades)} "
+                    f"{format_dollars(d.put_dollars)} vs "
+                    f"Calls {format_trade_count(d.call_trades)} {format_dollars(d.call_dollars)}",
+                    style="#94a3b8",
+                )
+            else:
+                calls_d = format_dollars(snap.option_call_dollars)
+                puts_d = format_dollars(snap.option_put_dollars)
+                t.append(
+                    f"  |  Ticker Opts Bull {format_dollars(snap.option_bull_dollars)} vs "
+                    f"Bear {format_dollars(snap.option_bear_dollars)}  "
+                    f"(Puts {puts_d} / Calls {calls_d})",
+                    style="#94a3b8",
+                )
         self.update(t)
 
-    def show_ticker_summary(self, snap: TickerSnapshot | None, active_ticker: str | None) -> None:
+    def show_ticker_summary(
+        self,
+        snap: TickerSnapshot | None,
+        active_ticker: str | None,
+        day_summary: DailyOptionsSummary | None = None,
+    ) -> None:
         t = Text()
         if snap is None:
             t.append("WATCHLIST OVERVIEW  ", style="bold #38bdf8")
+            if day_summary is not None:
+                t.append_text(render_daily_puts_calls(day_summary))
+                t.append("\n")
+            else:
+                t.append(
+                    "Select any print in Shares Tape or Options Tape to inspect exact "
+                    "bullish/bearish order-flow logic.\n",
+                    style="#94a3b8",
+                )
             t.append(
-                "Select any print in Shares Tape or Options Tape to inspect exact bullish/bearish "
-                "order-flow logic. Press [a] to add tickers or [x] to remove.\n",
-                style="#94a3b8",
-            )
-            t.append(
-                "Note: * marks index tickers whose liquid ETF proxy supplies shares & options tape "
-                "(e.g. DJI -> ^DJI spot + DIA tape/options).",
+                "Select any print to inspect flow logic  ·  [a] Add  [x] Remove  [0-9] Focus  "
+                "(* = index spot + liquid ETF proxy tape)",
                 style="#64748b",
             )
             self.update(t)
@@ -300,13 +365,14 @@ class SentimentInspector(Static):
             t.append(f"NBBO {snap.bid:.2f}x{snap.ask:.2f}", style="#94a3b8")
         sh_bull = format_dollars(snap.share_bull_dollars)
         sh_bear = format_dollars(snap.share_bear_dollars)
-        op_bull = format_dollars(snap.option_bull_dollars)
-        op_bear = format_dollars(snap.option_bear_dollars)
-        t.append(
-            f"\nShares: Bull {sh_bull} vs Bear {sh_bear}  |  "
-            f"Options: Bull {op_bull} vs Bear {op_bear}",
-            style="#cbd5e1",
-        )
+        t.append(f"\nShares: Bull {sh_bull} vs Bear {sh_bear}  |  ", style="#cbd5e1")
+        active_day = snap.daily_options or day_summary
+        if active_day is not None:
+            t.append_text(render_daily_puts_calls(active_day))
+        else:
+            op_bull = format_dollars(snap.option_bull_dollars)
+            op_bear = format_dollars(snap.option_bear_dollars)
+            t.append(f"Options: Bull {op_bull} vs Bear {op_bear}", style="#cbd5e1")
         if snap.top_bull_contract:
             t.append(f"  |  Top Bull: {snap.top_bull_contract}", style="#22c55e")
         if snap.top_bear_contract:
@@ -469,7 +535,10 @@ class HelpModal(ModalScreen[None]):
         legend.append("· NEUTRAL\n", style="#94a3b8")
         legend.append(
             "  • Tags: WHALE (>=$250K prem), SWEEP (>=$50K through NBBO), "
-            "UNUS (Vol > 1.25x OI), 0DTE\n",
+            "UNUS (Vol > 1.25x OI), 0DTE\n"
+            "  • Day Puts vs Calls bar: Strictly tracks the current ET trading day's total\n"
+            "    put vs call dollar notional and observed trades across near-term expirations\n"
+            "    (resets automatically each trading day; shows prior session dimmed pre-market).\n",
             style="#f59e0b",
         )
         legend.append("\nIndex Mapping:\n", style="bold #f8fafc")

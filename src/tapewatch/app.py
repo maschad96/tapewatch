@@ -15,11 +15,14 @@ from textual.widgets import Button, DataTable, Footer, Static
 from tapewatch.classifier import format_count, format_dollars
 from tapewatch.config import Settings, WatchlistStore
 from tapewatch.models import (
+    ET,
+    DailyOptionsSummary,
     MarketSession,
     OptionPrint,
     SentimentFilter,
     SharePrint,
     TickerSnapshot,
+    resolve_trading_day,
 )
 from tapewatch.providers import DataProvider, YahooProvider, build_provider
 from tapewatch.storage import TapeStorage
@@ -31,6 +34,7 @@ from tapewatch.widgets import (
     SentimentInspector,
     TickerChip,
     format_et_time,
+    render_daily_puts_calls,
     sentiment_style,
     side_style,
 )
@@ -121,6 +125,7 @@ class TapeWatchApp(App[None]):
                 yield DataTable(id="shares-table", cursor_type="row", zebra_stripes=True)
             with Vertical(id="options-pane", classes="tape-pane"):
                 yield Static("OPTIONS TAPE", id="options-header", classes="pane-header")
+                yield Static("DAY PUTS vs CALLS", id="options-day-bar", classes="pane-subbar")
                 yield DataTable(id="options-table", cursor_type="row", zebra_stripes=True)
         yield SentimentInspector(id="inspector")
         yield Footer()
@@ -450,23 +455,82 @@ class TapeWatchApp(App[None]):
                 key=pr.id,
             )
 
+    def _compute_daily_options_summary(
+        self, active_ticker: str | None = None
+    ) -> DailyOptionsSummary:
+        """Aggregate current ET trading day Put vs Call totals for ALL or one focused ticker."""
+        target_symbols = [active_ticker] if active_ticker else list(self.tickers)
+        snap_days = [
+            snap.daily_options.trading_day
+            for s in target_symbols
+            if (snap := self.snapshots.get(s)) is not None and snap.daily_options is not None
+        ]
+        target_day = resolve_trading_day(regular_market_day=max(snap_days) if snap_days else None)
+
+        summaries: list[DailyOptionsSummary] = []
+        fallback_syms: set[str] = set()
+        for sym in target_symbols:
+            snap = self.snapshots.get(sym)
+            if (
+                snap is not None
+                and snap.daily_options is not None
+                and snap.daily_options.trading_day == target_day
+            ):
+                summaries.append(snap.daily_options)
+                continue
+            fallback_syms.add(sym)
+
+        # Fallback from in-memory option prints strictly dated on target_day (ET)
+        # (used during initial cache hydration or unit tests before chain poll populates ledger)
+        if fallback_syms:
+            put_trades = put_contracts = call_trades = call_contracts = 0
+            put_dollars = call_dollars = 0.0
+            for pr in self.option_prints:
+                if pr.symbol not in fallback_syms:
+                    continue
+                if pr.timestamp.astimezone(ET).date() != target_day:
+                    continue
+                if pr.contract_type == "PUT":
+                    put_trades += 1
+                    put_contracts += pr.size
+                    put_dollars += pr.premium
+                else:
+                    call_trades += 1
+                    call_contracts += pr.size
+                    call_dollars += pr.premium
+            summaries.append(
+                DailyOptionsSummary(
+                    trading_day=target_day,
+                    put_trades=put_trades,
+                    put_contracts=put_contracts,
+                    put_dollars=round(put_dollars, 2),
+                    call_trades=call_trades,
+                    call_contracts=call_contracts,
+                    call_dollars=round(call_dollars, 2),
+                )
+            )
+
+        return DailyOptionsSummary.combine(summaries, default_day=target_day)
+
     def _render_options_table(self) -> None:
         table = self.query_one("#options-table", DataTable)
         rows = [p for p in self.option_prints if self._matches_filter(p)][:160]
 
         bull_d = sum(p.premium for p in rows if p.sentiment.is_bullish)
         bear_d = sum(p.premium for p in rows if p.sentiment.is_bearish)
-        call_d = sum(p.premium for p in rows if p.contract_type == "CALL")
-        put_d = sum(p.premium for p in rows if p.contract_type == "PUT")
         scope = self.active_ticker or "ALL"
 
         hdr = Text()
         hdr.append("OPTIONS TAPE ", style="bold #a855f7")
         hdr.append(f"[{scope}] ", style="#94a3b8")
         hdr.append(f"Bull {format_dollars(bull_d)} ", style="#22c55e")
+        hdr.append("vs ", style="#64748b")
         hdr.append(f"Bear {format_dollars(bear_d)} ", style="#ef4444")
-        hdr.append(f"· C:{format_dollars(call_d)} P:{format_dollars(put_d)}", style="#64748b")
+        hdr.append(f"({len(rows)} prints)", style="#64748b")
         self.query_one("#options-header", Static).update(hdr)
+
+        day_summary = self._compute_daily_options_summary(self.active_ticker)
+        self.query_one("#options-day-bar", Static).update(render_daily_puts_calls(day_summary))
 
         table.clear(columns=False)
         self._visible_options.clear()
@@ -497,7 +561,8 @@ class TapeWatchApp(App[None]):
     def _render_default_inspector(self) -> None:
         insp = self.query_one("#inspector", SentimentInspector)
         snap = self.snapshots.get(self.active_ticker) if self.active_ticker else None
-        insp.show_ticker_summary(snap, self.active_ticker)
+        day_summary = self._compute_daily_options_summary(self.active_ticker)
+        insp.show_ticker_summary(snap, self.active_ticker, day_summary=day_summary)
 
     # ---- Events & Actions ----
 

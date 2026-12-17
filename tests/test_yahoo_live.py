@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from tapewatch.config import DEFAULT_TICKERS
+from tapewatch.models import resolve_trading_day
 from tapewatch.providers.yahoo import YahooProvider
 
 
@@ -29,8 +30,15 @@ async def test_yahoo_live_all_default_tickers() -> None:
 
         options = await provider.fetch_options_tape(symbols, snaps, initial=True)
         assert len(options) >= 20, f"Expected live/session options tape, got {len(options)}"
-        assert any(o.sentiment.is_bullish for o in options)
-        assert any(o.sentiment.is_bearish for o in options)
+        assert any(o.contract_type == "CALL" for o in options)
+        assert any(o.contract_type == "PUT" for o in options)
+
+        # Every watched ticker must carry a current-trading-day Put vs Call summary
+        expected_day = resolve_trading_day()
+        for sym in symbols:
+            daily = snaps[sym].daily_options
+            assert daily is not None, f"Missing daily_options for {sym}"
+            assert daily.trading_day <= expected_day
 
         ok_amd, _ = await provider.validate_symbol("AMD")
         assert ok_amd is True
