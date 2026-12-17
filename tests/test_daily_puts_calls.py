@@ -15,11 +15,26 @@ from tapewatch.models import (
     ET,
     DailyOptionsLedger,
     DailyOptionsSummary,
+    MarketSession,
     TickerSnapshot,
     resolve_trading_day,
 )
-from tapewatch.providers.yahoo import YahooProvider
+from tapewatch.providers.yahoo import YahooProvider, _extract_active_price
 from tapewatch.widgets import render_daily_puts_calls
+
+
+def test_premarket_change_compares_against_prior_regular_close() -> None:
+    # Yahoo during PRE sets regularMarketPrice to yesterday's close (2.49) and
+    # regularMarketPreviousClose to two sessions ago (2.87).
+    q = {
+        "regularMarketPrice": 2.49,
+        "regularMarketPreviousClose": 2.87,
+        "preMarketPrice": 2.70,
+    }
+    px, chg, pct = _extract_active_price(q, MarketSession.PRE)
+    assert px == pytest.approx(2.70)
+    assert chg == pytest.approx(0.21)
+    assert pct == pytest.approx(8.4337, rel=1e-3)
 
 
 def test_resolve_trading_day_weekday_and_weekend() -> None:

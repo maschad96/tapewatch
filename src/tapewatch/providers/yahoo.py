@@ -145,6 +145,7 @@ class YahooProvider(DataProvider):
         # Live delta trackers
         self._prev_share_vol: dict[str, int] = {}
         self._prev_share_price: dict[str, float] = {}
+        self._prev_ext_time: dict[str, int] = {}
         self._prev_opt_vol: dict[str, int] = {}
         self._seeded_opt_symbols: set[str] = set()
         self._day_ledger = DailyOptionsLedger()
@@ -323,7 +324,12 @@ class YahooProvider(DataProvider):
             session = _map_session(tape_q.get("marketState") or spot_q.get("marketState"))
             spot_price, spot_chg, spot_chg_pct = _extract_active_price(spot_q, session)
             tape_price, _, _ = _extract_active_price(tape_q, session)
-            prev_close = float(spot_q.get("regularMarketPreviousClose") or spot_price or 0.0)
+            prev_close = float(
+                (spot_q.get("regularMarketPrice") if session == MarketSession.PRE else None)
+                or spot_q.get("regularMarketPreviousClose")
+                or spot_price
+                or 0.0
+            )
 
             bid = _pos_float(tape_q.get("bid"))
             ask = _pos_float(tape_q.get("ask"))
@@ -372,9 +378,12 @@ class YahooProvider(DataProvider):
             )
             updated[spec.display] = snap
 
-            # Emit a live volume-delta share print when volume advances between REST polls
+            # Emit a live volume-delta share print when volume advances between REST polls,
+            # or when extended-hours timestamp advances during PRE/POST (where Yahoo does not
+            # increment regularMarketVolume).
             prev_vol = self._prev_share_vol.get(spec.tape_symbol)
             prev_px = self._prev_share_price.get(spec.tape_symbol)
+            emitted_live = False
             if prev_vol is not None and vol > prev_vol and tape_price > 0:
                 delta = vol - prev_vol
                 if delta > 0:
@@ -392,6 +401,35 @@ class YahooProvider(DataProvider):
                         is_live=True,
                     )
                     new_prints.append(pr)
+                    emitted_live = True
+
+            if session in (MarketSession.PRE, MarketSession.POST) and tape_price > 0:
+                ext_ts = int(
+                    tape_q.get(
+                        "preMarketTime" if session == MarketSession.PRE else "postMarketTime"
+                    )
+                    or 0
+                )
+                prev_ext = self._prev_ext_time.get(spec.tape_symbol)
+                if ext_ts > 0:
+                    self._prev_ext_time[spec.tape_symbol] = max(ext_ts, prev_ext or 0)
+                if not emitted_live and prev_ext is not None and ext_ts > prev_ext:
+                    pr = classify_share_print(
+                        print_id=_make_id("ext", spec.display, ext_ts, tape_price),
+                        symbol=spec.display,
+                        source_symbol=spec.tape_symbol,
+                        timestamp=datetime.fromtimestamp(ext_ts, tz=UTC),
+                        price=tape_price,
+                        size=1,
+                        bid=bid,
+                        ask=ask,
+                        prev_price=prev_px,
+                        session=session,
+                        is_live=True,
+                        extra_tags=("EXT",),
+                    )
+                    new_prints.append(pr)
+
             self._prev_share_vol[spec.tape_symbol] = vol
             if tape_price > 0:
                 self._prev_share_price[spec.tape_symbol] = tape_price
@@ -826,10 +864,18 @@ class YahooProvider(DataProvider):
                                 self._prev_share_vol[tick_id] = max(day_vol, prev_vol or 0)
                             self._prev_share_price[tick_id] = price
 
+                            sess = snap.session if snap else MarketSession.REGULAR
+                            if (
+                                trade_size <= 0
+                                and sess in (MarketSession.PRE, MarketSession.POST)
+                                and prev_px is not None
+                                and abs(price - prev_px) > 1e-6
+                            ):
+                                trade_size = 1
+
                             if trade_size > 0:
                                 bid = _pos_float(tick.get("bid")) or (snap.bid if snap else None)
                                 ask = _pos_float(tick.get("ask")) or (snap.ask if snap else None)
-                                sess = snap.session if snap else MarketSession.REGULAR
                                 pr = classify_share_print(
                                     print_id=_make_id(
                                         "ws", sp.display, ts.timestamp(), price, trade_size
@@ -865,7 +911,8 @@ def _extract_active_price(q: dict[str, Any], session: MarketSession) -> tuple[fl
         return px, chg, pct
     if session == MarketSession.PRE and (q.get("preMarketPrice") or 0) > 0:
         px = float(q["preMarketPrice"])
-        prev = float(q.get("regularMarketPreviousClose") or px)
+        # During PRE, regularMarketPrice is yesterday's close (previousClose is 2 days ago).
+        prev = float(q.get("regularMarketPrice") or q.get("regularMarketPreviousClose") or px)
         chg = px - prev
         pct = (chg / prev * 100.0) if prev > 0 else 0.0
         return px, chg, pct
