@@ -74,6 +74,8 @@ class TapeWatchApp(App[None]):
         Binding("9", "focus_idx(8)", "9", show=False),
         Binding("[", "prev_ticker", "Prev", show=False),
         Binding("]", "next_ticker", "Next", show=False),
+        Binding("t", "scroll_top", "Top", show=False),
+        Binding("home", "scroll_top", "Top", show=False),
         Binding("question_mark", "show_help", "Legend"),
         Binding("q", "quit", "Quit"),
     ]
@@ -108,6 +110,13 @@ class TapeWatchApp(App[None]):
         self._paused_options: list[OptionPrint] = []
         self._visible_shares: dict[str, SharePrint] = {}
         self._visible_options: dict[str, OptionPrint] = {}
+        self._rendered_share_keys: list[str] = []
+        self._rendered_option_keys: list[str] = []
+        self._shares_scroll_held: bool = False
+        self._options_scroll_held: bool = False
+        self._dirty_ui: bool = False
+        self._dirty_metrics: bool = False
+        self._inspected_item: tuple[Literal["share", "option"], str] | None = None
 
         self.active_ticker: str | None = None  # None = ALL watched tickers
         self.sentiment_filter: SentimentFilter = SentimentFilter.ALL
@@ -142,8 +151,9 @@ class TapeWatchApp(App[None]):
         if cached_op:
             self._ingest_options(cached_op, persist=False)
 
-        self._render_all()
+        self._render_all(reset_scroll=True)
         self.set_interval(1.0, self._tick_clock)
+        self.set_interval(0.25, self._flush_dirty_ui)
 
         if self._enable_bg:
             self._bg_tasks.append(asyncio.create_task(self._bootstrap_and_poll()))
@@ -243,8 +253,8 @@ class TapeWatchApp(App[None]):
                     self._ingest_shares([pr], persist=True)
                     changed = True
                 if changed:
-                    self._recompute_flow_metrics()
-                    self._render_all()
+                    self._dirty_metrics = True
+                    self._dirty_ui = True
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -367,12 +377,32 @@ class TapeWatchApp(App[None]):
     def _tick_clock(self) -> None:
         self._render_header()
 
-    def _render_all(self) -> None:
+    def _flush_dirty_ui(self) -> None:
+        """Coalesce high-frequency WebSocket bursts at 4Hz and resume scroll-held panes at top."""
+        sh_table = self.query_one("#shares-table", DataTable)
+        op_table = self.query_one("#options-table", DataTable)
+        resumed = False
+        if self._shares_scroll_held and sh_table.scroll_target_y <= 0.5:
+            self._shares_scroll_held = False
+            resumed = True
+        if self._options_scroll_held and op_table.scroll_target_y <= 0.5:
+            self._options_scroll_held = False
+            resumed = True
+
+        if not self._dirty_ui and not resumed:
+            return
+        if self._dirty_metrics:
+            self._recompute_flow_metrics()
+            self._dirty_metrics = False
+        self._dirty_ui = False
+        self._render_all(reset_scroll=False)
+
+    def _render_all(self, *, reset_scroll: bool = False) -> None:
         self._render_header()
         self._refresh_chips()
-        self._render_shares_table()
-        self._render_options_table()
-        self._render_default_inspector()
+        self._render_shares_table(reset_scroll=reset_scroll)
+        self._render_options_table(reset_scroll=reset_scroll)
+        self._render_inspector()
 
     def _render_header(self) -> None:
         snaps = (
@@ -418,13 +448,35 @@ class TapeWatchApp(App[None]):
             else:
                 chip.refresh_snapshot(self.snapshots.get(chip.symbol))
 
-    def _render_shares_table(self) -> None:
+    def _render_shares_table(self, *, reset_scroll: bool = False) -> None:
         table = self.query_one("#shares-table", DataTable)
         rows = [p for p in self.share_prints if self._matches_filter(p)][:160]
+        new_keys = [p.id for p in rows]
 
         bull_d = sum(p.notional for p in rows if p.sentiment.is_bullish)
         bear_d = sum(p.notional for p in rows if p.sentiment.is_bearish)
         scope = self.active_ticker or "ALL"
+
+        # If user has scrolled down inside Shares Tape, freeze its rows so scrolling never jumps
+        is_scrolled_down = not reset_scroll and table.scroll_target_y > 0.5
+        if is_scrolled_down:
+            self._shares_scroll_held = True
+            rendered_set = set(self._rendered_share_keys)
+            pending_new = sum(1 for k in new_keys if k not in rendered_set)
+            hdr = Text()
+            hdr.append("SHARES TAPE ", style="bold #38bdf8")
+            hdr.append(f"[{scope}] ", style="#94a3b8")
+            hdr.append(f"Bull {format_dollars(bull_d)} ", style="#22c55e")
+            hdr.append("vs ", style="#64748b")
+            hdr.append(f"Bear {format_dollars(bear_d)} ", style="#ef4444")
+            if pending_new > 0:
+                hdr.append(f"⏸ HOLD (+{pending_new} new · ↑ top)", style="bold #f59e0b")
+            else:
+                hdr.append("⏸ SCROLL HOLD (↑ top)", style="#f59e0b")
+            self.query_one("#shares-header", Static).update(hdr)
+            return
+
+        self._shares_scroll_held = False
         hdr = Text()
         hdr.append("SHARES TAPE ", style="bold #38bdf8")
         hdr.append(f"[{scope}] ", style="#94a3b8")
@@ -434,26 +486,50 @@ class TapeWatchApp(App[None]):
         hdr.append(f"({len(rows)} prints)", style="#64748b")
         self.query_one("#shares-header", Static).update(hdr)
 
-        table.clear(columns=False)
-        self._visible_shares.clear()
-        for pr in rows:
-            self._visible_shares[pr.id] = pr
-            sym_lbl = f"{pr.symbol}*" if pr.symbol != pr.source_symbol else pr.symbol
-            tag_txt = " ".join(pr.tags[:2])
-            table.add_row(
-                Text(format_et_time(pr.timestamp), style="#94a3b8"),
-                Text(sym_lbl, style="bold #f8fafc"),
-                Text(f"{pr.price:.2f}", style="#e2e8f0"),
-                Text(format_count(pr.size), style="#cbd5e1"),
-                Text(
-                    format_dollars(pr.notional),
-                    style="bold #f59e0b" if pr.is_unusual else "#e2e8f0",
-                ),
-                Text(pr.side.value, style=side_style(pr.side.value)),
-                Text(pr.sentiment.short_label, style=sentiment_style(pr.sentiment)),
-                Text(tag_txt, style="bold #f59e0b" if pr.is_unusual else "#64748b"),
-                key=pr.id,
-            )
+        # Skip rebuilding table completely when visible rows did not change
+        if not reset_scroll and new_keys == self._rendered_share_keys:
+            return
+
+        selected_key: str | None = None
+        if (
+            not reset_scroll
+            and self._rendered_share_keys
+            and 0 < table.cursor_row < len(self._rendered_share_keys)
+        ):
+            selected_key = self._rendered_share_keys[table.cursor_row]
+
+        with table.prevent(DataTable.RowHighlighted):
+            table.clear(columns=False)
+            self._visible_shares.clear()
+            for pr in rows:
+                self._visible_shares[pr.id] = pr
+                sym_lbl = f"{pr.symbol}*" if pr.symbol != pr.source_symbol else pr.symbol
+                tag_txt = " ".join(pr.tags[:2])
+                table.add_row(
+                    Text(format_et_time(pr.timestamp), style="#94a3b8"),
+                    Text(sym_lbl, style="bold #f8fafc"),
+                    Text(f"{pr.price:.2f}", style="#e2e8f0"),
+                    Text(format_count(pr.size), style="#cbd5e1"),
+                    Text(
+                        format_dollars(pr.notional),
+                        style="bold #f59e0b" if pr.is_unusual else "#e2e8f0",
+                    ),
+                    Text(pr.side.value, style=side_style(pr.side.value)),
+                    Text(pr.sentiment.short_label, style=sentiment_style(pr.sentiment)),
+                    Text(tag_txt, style="bold #f59e0b" if pr.is_unusual else "#64748b"),
+                    key=pr.id,
+                )
+            self._rendered_share_keys = new_keys
+            if reset_scroll:
+                if new_keys:
+                    table.move_cursor(row=0, animate=False, scroll=False)
+                table.scroll_to(y=0, animate=False, force=True, immediate=True)
+            elif selected_key and selected_key in new_keys:
+                new_idx = new_keys.index(selected_key)
+                max_visible = max(1, table.size.height - 2)
+                if new_idx < max_visible:
+                    table.move_cursor(row=new_idx, animate=False, scroll=False)
+                table.scroll_to(y=0, animate=False, force=True, immediate=True)
 
     def _compute_daily_options_summary(
         self, active_ticker: str | None = None
@@ -512,14 +588,39 @@ class TapeWatchApp(App[None]):
 
         return DailyOptionsSummary.combine(summaries, default_day=target_day)
 
-    def _render_options_table(self) -> None:
+    def _render_options_table(self, *, reset_scroll: bool = False) -> None:
         table = self.query_one("#options-table", DataTable)
         rows = [p for p in self.option_prints if self._matches_filter(p)][:160]
+        new_keys = [p.id for p in rows]
 
         bull_d = sum(p.premium for p in rows if p.sentiment.is_bullish)
         bear_d = sum(p.premium for p in rows if p.sentiment.is_bearish)
         scope = self.active_ticker or "ALL"
 
+        # Always keep the Current Trading Day Puts vs Calls bar live even while scrolling!
+        day_summary = self._compute_daily_options_summary(self.active_ticker)
+        self.query_one("#options-day-bar", Static).update(render_daily_puts_calls(day_summary))
+
+        # Freeze Options table rows while user is scrolled down so scrolling never jumps
+        is_scrolled_down = not reset_scroll and table.scroll_target_y > 0.5
+        if is_scrolled_down:
+            self._options_scroll_held = True
+            rendered_set = set(self._rendered_option_keys)
+            pending_new = sum(1 for k in new_keys if k not in rendered_set)
+            hdr = Text()
+            hdr.append("OPTIONS TAPE ", style="bold #a855f7")
+            hdr.append(f"[{scope}] ", style="#94a3b8")
+            hdr.append(f"Bull {format_dollars(bull_d)} ", style="#22c55e")
+            hdr.append("vs ", style="#64748b")
+            hdr.append(f"Bear {format_dollars(bear_d)} ", style="#ef4444")
+            if pending_new > 0:
+                hdr.append(f"⏸ HOLD (+{pending_new} new · ↑ top)", style="bold #f59e0b")
+            else:
+                hdr.append("⏸ SCROLL HOLD (↑ top)", style="#f59e0b")
+            self.query_one("#options-header", Static).update(hdr)
+            return
+
+        self._options_scroll_held = False
         hdr = Text()
         hdr.append("OPTIONS TAPE ", style="bold #a855f7")
         hdr.append(f"[{scope}] ", style="#94a3b8")
@@ -529,37 +630,69 @@ class TapeWatchApp(App[None]):
         hdr.append(f"({len(rows)} prints)", style="#64748b")
         self.query_one("#options-header", Static).update(hdr)
 
-        day_summary = self._compute_daily_options_summary(self.active_ticker)
-        self.query_one("#options-day-bar", Static).update(render_daily_puts_calls(day_summary))
+        # Skip rebuilding table completely when visible rows did not change
+        if not reset_scroll and new_keys == self._rendered_option_keys:
+            return
 
-        table.clear(columns=False)
-        self._visible_options.clear()
-        for pr in rows:
-            self._visible_options[pr.id] = pr
-            sym_lbl = f"{pr.symbol}*" if pr.symbol != pr.source_symbol else pr.symbol
-            cp_style = "bold #38bdf8" if pr.contract_type == "CALL" else "bold #e879f9"
-            vol_oi = f"{format_count(pr.volume)}/{format_count(pr.open_interest)}"
-            vol_hot = pr.volume > pr.open_interest and pr.volume >= 500
-            tag_map = {"WHALE": "WHL", "SWEEP": "SWP", "UNUSUAL": "UNUS"}
-            tags_short = tag_map.get(pr.tags[0], pr.tags[0]) if pr.tags else ""
-            table.add_row(
-                Text(format_et_time(pr.timestamp), style="#94a3b8"),
-                Text(sym_lbl, style="bold #f8fafc"),
-                Text(pr.contract_label, style=cp_style),
-                Text(f"{pr.price:.2f}", style="#e2e8f0"),
-                Text(vol_oi, style="bold #f59e0b" if vol_hot else "#cbd5e1"),
-                Text(
-                    format_dollars(pr.premium),
-                    style="bold #f59e0b" if pr.is_unusual else "#e2e8f0",
-                ),
-                Text(pr.side.value, style=side_style(pr.side.value)),
-                Text(pr.sentiment.short_label, style=sentiment_style(pr.sentiment)),
-                Text(tags_short, style="bold #f59e0b" if pr.is_unusual else "#64748b"),
-                key=pr.id,
-            )
+        selected_key: str | None = None
+        if (
+            not reset_scroll
+            and self._rendered_option_keys
+            and 0 < table.cursor_row < len(self._rendered_option_keys)
+        ):
+            selected_key = self._rendered_option_keys[table.cursor_row]
 
-    def _render_default_inspector(self) -> None:
+        with table.prevent(DataTable.RowHighlighted):
+            table.clear(columns=False)
+            self._visible_options.clear()
+            for pr in rows:
+                self._visible_options[pr.id] = pr
+                sym_lbl = f"{pr.symbol}*" if pr.symbol != pr.source_symbol else pr.symbol
+                cp_style = "bold #38bdf8" if pr.contract_type == "CALL" else "bold #e879f9"
+                vol_oi = f"{format_count(pr.volume)}/{format_count(pr.open_interest)}"
+                vol_hot = pr.volume > pr.open_interest and pr.volume >= 500
+                tag_map = {"WHALE": "WHL", "SWEEP": "SWP", "UNUSUAL": "UNUS"}
+                tags_short = tag_map.get(pr.tags[0], pr.tags[0]) if pr.tags else ""
+                table.add_row(
+                    Text(format_et_time(pr.timestamp), style="#94a3b8"),
+                    Text(sym_lbl, style="bold #f8fafc"),
+                    Text(pr.contract_label, style=cp_style),
+                    Text(f"{pr.price:.2f}", style="#e2e8f0"),
+                    Text(vol_oi, style="bold #f59e0b" if vol_hot else "#cbd5e1"),
+                    Text(
+                        format_dollars(pr.premium),
+                        style="bold #f59e0b" if pr.is_unusual else "#e2e8f0",
+                    ),
+                    Text(pr.side.value, style=side_style(pr.side.value)),
+                    Text(pr.sentiment.short_label, style=sentiment_style(pr.sentiment)),
+                    Text(tags_short, style="bold #f59e0b" if pr.is_unusual else "#64748b"),
+                    key=pr.id,
+                )
+            self._rendered_option_keys = new_keys
+            if reset_scroll:
+                if new_keys:
+                    table.move_cursor(row=0, animate=False, scroll=False)
+                table.scroll_to(y=0, animate=False, force=True, immediate=True)
+            elif selected_key and selected_key in new_keys:
+                new_idx = new_keys.index(selected_key)
+                max_visible = max(1, table.size.height - 2)
+                if new_idx < max_visible:
+                    table.move_cursor(row=new_idx, animate=False, scroll=False)
+                table.scroll_to(y=0, animate=False, force=True, immediate=True)
+
+    def _render_inspector(self) -> None:
         insp = self.query_one("#inspector", SentimentInspector)
+        if self._inspected_item is not None:
+            kind, key = self._inspected_item
+            if kind == "share" and key in self._visible_shares:
+                sh_pr = self._visible_shares[key]
+                insp.show_share_print(sh_pr, self.snapshots.get(sh_pr.symbol))
+                return
+            if kind == "option" and key in self._visible_options:
+                op_pr = self._visible_options[key]
+                insp.show_option_print(op_pr, self.snapshots.get(op_pr.symbol))
+                return
+            self._inspected_item = None
         snap = self.snapshots.get(self.active_ticker) if self.active_ticker else None
         day_summary = self._compute_daily_options_summary(self.active_ticker)
         insp.show_ticker_summary(snap, self.active_ticker, day_summary=day_summary)
@@ -568,7 +701,8 @@ class TapeWatchApp(App[None]):
 
     def on_ticker_chip_selected(self, event: TickerChip.Selected) -> None:
         self.active_ticker = event.symbol
-        self._render_all()
+        self._inspected_item = None
+        self._render_all(reset_scroll=True)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "add-chip-btn":
@@ -578,9 +712,11 @@ class TapeWatchApp(App[None]):
         row_key = str(event.row_key.value) if event.row_key else ""
         insp = self.query_one("#inspector", SentimentInspector)
         if event.data_table.id == "shares-table" and row_key in self._visible_shares:
+            self._inspected_item = ("share", row_key)
             sh_pr = self._visible_shares[row_key]
             insp.show_share_print(sh_pr, self.snapshots.get(sh_pr.symbol))
         elif event.data_table.id == "options-table" and row_key in self._visible_options:
+            self._inspected_item = ("option", row_key)
             op_pr = self._visible_options[row_key]
             insp.show_option_print(op_pr, self.snapshots.get(op_pr.symbol))
 
@@ -649,14 +785,16 @@ class TapeWatchApp(App[None]):
         self.storage.purge_symbol(symbol)
         await self._rebuild_watchlist_strip()
         self._recompute_flow_metrics()
-        self._render_all()
+        self._inspected_item = None
+        self._render_all(reset_scroll=True)
         self.notify(f"Removed {symbol} from watchlist.", severity="information")
         return True
 
     def action_cycle_filter(self) -> None:
         idx = FILTER_ORDER.index(self.sentiment_filter)
         self.sentiment_filter = FILTER_ORDER[(idx + 1) % len(FILTER_ORDER)]
-        self._render_all()
+        self._inspected_item = None
+        self._render_all(reset_scroll=True)
 
     def action_toggle_pause(self) -> None:
         self.paused = not self.paused
@@ -695,24 +833,34 @@ class TapeWatchApp(App[None]):
 
     def action_focus_all(self) -> None:
         self.active_ticker = None
-        self._render_all()
+        self._inspected_item = None
+        self._render_all(reset_scroll=True)
 
     def action_focus_idx(self, idx: int) -> None:
         if 0 <= idx < len(self.tickers):
             self.active_ticker = self.tickers[idx]
-            self._render_all()
+            self._inspected_item = None
+            self._render_all(reset_scroll=True)
 
     def action_prev_ticker(self) -> None:
         order: list[str | None] = [None, *self.tickers]
         cur = order.index(self.active_ticker) if self.active_ticker in order else 0
         self.active_ticker = order[(cur - 1) % len(order)]
-        self._render_all()
+        self._inspected_item = None
+        self._render_all(reset_scroll=True)
 
     def action_next_ticker(self) -> None:
         order: list[str | None] = [None, *self.tickers]
         cur = order.index(self.active_ticker) if self.active_ticker in order else 0
         self.active_ticker = order[(cur + 1) % len(order)]
-        self._render_all()
+        self._inspected_item = None
+        self._render_all(reset_scroll=True)
+
+    def action_scroll_top(self) -> None:
+        """Jump both tapes back to row 0 and immediately resume live streaming."""
+        self._shares_scroll_held = False
+        self._options_scroll_held = False
+        self._render_all(reset_scroll=True)
 
     def action_show_help(self) -> None:
         self.push_screen(HelpModal())

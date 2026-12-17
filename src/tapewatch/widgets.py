@@ -553,7 +553,8 @@ class HelpModal(ModalScreen[None]):
             "  f      Cycle filter         0      Show ALL tickers\n"
             "  1-9    Focus ticker #1-9    [ / ]  Previous / Next ticker\n"
             "  s / o  Zoom Shares/Options  p      Pause / Resume live tape\n"
-            "  r      Force refresh now    q      Quit cleanly\n",
+            "  t/Home Snap to top & resume r      Force refresh now\n"
+            "  q      Quit cleanly         (Scrolling down auto-holds that pane)\n",
             style="#e2e8f0",
         )
 
