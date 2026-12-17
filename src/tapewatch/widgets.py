@@ -160,7 +160,15 @@ class HeaderPulseBar(Static):
 
         scope = active_ticker or "ALL"
         t.append(f"   Scope: {scope}", style="bold #38bdf8")
-        t.append(f"  Filter: {sentiment_filter.value}", style="#cbd5e1")
+        filter_style = {
+            SentimentFilter.ALL: "#cbd5e1",
+            SentimentFilter.BULLISH: "bold #22c55e",
+            SentimentFilter.BEARISH: "bold #ef4444",
+            SentimentFilter.UNUSUAL: "bold #f59e0b",
+            SentimentFilter.WHALE: "bold #f59e0b",
+        }[sentiment_filter]
+        t.append("  Filter: ", style="#94a3b8")
+        t.append(sentiment_filter.value, style=filter_style)
         t.append(f"   {now_et}", style="bold #e2e8f0")
 
         if last_error:
@@ -550,11 +558,11 @@ class HelpModal(ModalScreen[None]):
         legend.append("\nKeyboard Shortcuts:\n", style="bold #38bdf8")
         legend.append(
             "  a      Add ticker(s)        x / d  Remove ticker\n"
-            "  f      Cycle filter         0      Show ALL tickers\n"
-            "  1-9    Focus ticker #1-9    [ / ]  Previous / Next ticker\n"
-            "  s / o  Zoom Shares/Options  p      Pause / Resume live tape\n"
-            "  t/Home Snap to top & resume r      Force refresh now\n"
-            "  q      Quit cleanly         (Scrolling down auto-holds that pane)\n",
+            "  f      Cycle filter         w      Toggle WHALE-only filter\n"
+            "  0      Show ALL tickers     1-9    Focus ticker #1-9\n"
+            "  [ / ]  Prev / Next ticker   s / o  Zoom Shares / Options\n"
+            "  p      Pause / Resume tape  t/Home Snap to top & resume\n"
+            "  r      Force refresh now    q      Quit cleanly\n",
             style="#e2e8f0",
         )
 

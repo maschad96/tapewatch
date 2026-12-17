@@ -265,3 +265,97 @@ async def test_unselected_ticker_is_never_evicted_by_high_volume_tickers(tmp_pat
         reloaded_xtnd_op = app.storage.load_options(["XTND"])
         assert len(reloaded_xtnd_sh) == 15
         assert len(reloaded_xtnd_op) == 8
+
+
+@pytest.mark.asyncio
+async def test_whale_filter_isolates_only_whale_prints(tmp_path: Path) -> None:
+    settings = Settings(
+        TAPEWATCH_WATCHLIST_PATH=tmp_path / "watchlist.json",
+        TAPEWATCH_DB_PATH=tmp_path / "tape.db",
+    )
+    app = TapeWatchApp(
+        settings=settings,
+        provider=YahooProvider(),
+        tickers_override=["NVDA"],
+        enable_background_tasks=False,
+    )
+    now = datetime.now(UTC)
+    async with app.run_test(size=(168, 44)) as pilot:
+        app.snapshots["NVDA"] = TickerSnapshot(
+            symbol="NVDA", spot_symbol="NVDA", tape_symbol="NVDA", price=130.0
+        )
+        # 1 WHALE share ($1.3M) + 1 BLOCK share ($390K, unusual but NOT whale)
+        sh_whale = classify_share_print(
+            print_id="sh-whale",
+            symbol="NVDA",
+            source_symbol="NVDA",
+            timestamp=now,
+            price=130.0,
+            size=10_000,
+            bid=129.95,
+            ask=130.00,
+            is_live=True,
+        )
+        sh_block = classify_share_print(
+            print_id="sh-block",
+            symbol="NVDA",
+            source_symbol="NVDA",
+            timestamp=now - timedelta(seconds=5),
+            price=130.0,
+            size=3_000,
+            bid=129.95,
+            ask=130.00,
+            is_live=True,
+        )
+        # 1 WHALE option ($300K prem) + 1 UNUSUAL-only option ($50K prem, Vol > OI)
+        op_whale = classify_option_print(
+            print_id="op-whale",
+            symbol="NVDA",
+            source_symbol="NVDA",
+            contract_symbol="NVDA261218C00130000",
+            contract_type="CALL",
+            strike=130.0,
+            expiration=now.date() + timedelta(days=1),
+            timestamp=now,
+            price=3.0,
+            size=1000,
+            bid=2.95,
+            ask=3.00,
+            volume=1500,
+            open_interest=500,
+            today=now.date(),
+            is_live=True,
+        )
+        op_unus = classify_option_print(
+            print_id="op-unus",
+            symbol="NVDA",
+            source_symbol="NVDA",
+            contract_symbol="NVDA261218C00135000",
+            contract_type="CALL",
+            strike=135.0,
+            expiration=now.date() + timedelta(days=1),
+            timestamp=now - timedelta(seconds=5),
+            price=1.0,
+            size=500,
+            bid=0.95,
+            ask=1.00,
+            volume=800,
+            open_interest=200,
+            today=now.date(),
+            is_live=True,
+        )
+        app._ingest_shares([sh_whale, sh_block], persist=False)
+        app._ingest_options([op_whale, op_unus], persist=False)
+        app._render_all(reset_scroll=True)
+        await pilot.pause(0.05)
+
+        assert app.query_one("#shares-table", DataTable).row_count == 2
+        assert app.query_one("#options-table", DataTable).row_count == 2
+
+        # Press 'w' -> WHALE filter isolates ONLY the 1 whale share + 1 whale option
+        await pilot.press("w")
+        await pilot.pause(0.05)
+        assert app.query_one("#shares-table", DataTable).row_count == 1
+        assert app.query_one("#options-table", DataTable).row_count == 1
+        assert list(app._visible_shares.keys()) == ["sh-whale"]
+        assert list(app._visible_options.keys()) == ["op-whale"]

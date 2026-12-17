@@ -45,6 +45,7 @@ FILTER_ORDER: tuple[SentimentFilter, ...] = (
     SentimentFilter.BULLISH,
     SentimentFilter.BEARISH,
     SentimentFilter.UNUSUAL,
+    SentimentFilter.WHALE,
 )
 TABLE_DISPLAY_LIMIT = 250
 
@@ -60,6 +61,7 @@ class TapeWatchApp(App[None]):
         Binding("x", "remove_ticker", "Remove Ticker"),
         Binding("d", "remove_ticker", "Remove", show=False),
         Binding("f", "cycle_filter", "Filter"),
+        Binding("w", "toggle_whale_filter", "Whale"),
         Binding("p", "toggle_pause", "Pause"),
         Binding("r", "force_refresh", "Refresh"),
         Binding("s", "zoom_shares", "Zoom Shares"),
@@ -481,6 +483,8 @@ class TapeWatchApp(App[None]):
             return item.sentiment.is_bearish
         if self.sentiment_filter == SentimentFilter.UNUSUAL:
             return item.is_unusual
+        if self.sentiment_filter == SentimentFilter.WHALE:
+            return item.is_whale
         return True
 
     def _tick_clock(self) -> None:
@@ -905,6 +909,15 @@ class TapeWatchApp(App[None]):
     def action_cycle_filter(self) -> None:
         idx = FILTER_ORDER.index(self.sentiment_filter)
         self.sentiment_filter = FILTER_ORDER[(idx + 1) % len(FILTER_ORDER)]
+        self._inspected_item = None
+        self._render_all(reset_scroll=True)
+
+    def action_toggle_whale_filter(self) -> None:
+        self.sentiment_filter = (
+            SentimentFilter.ALL
+            if self.sentiment_filter == SentimentFilter.WHALE
+            else SentimentFilter.WHALE
+        )
         self._inspected_item = None
         self._render_all(reset_scroll=True)
 

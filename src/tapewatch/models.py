@@ -75,6 +75,7 @@ class SentimentFilter(StrEnum):
     BULLISH = "BULLISH"
     BEARISH = "BEARISH"
     UNUSUAL = "UNUSUAL"
+    WHALE = "WHALE"
 
 
 class MarketSession(StrEnum):
@@ -113,6 +114,10 @@ class SharePrint(BaseModel):
     @property
     def is_unusual(self) -> bool:
         return any(t in self.tags for t in ("WHALE", "BLOCK", "SWEEP"))
+
+    @property
+    def is_whale(self) -> bool:
+        return "WHALE" in self.tags
 
 
 class OptionPrint(BaseModel):
@@ -159,6 +164,10 @@ class OptionPrint(BaseModel):
     @property
     def is_unusual(self) -> bool:
         return any(t in self.tags for t in ("WHALE", "SWEEP", "UNUSUAL"))
+
+    @property
+    def is_whale(self) -> bool:
+        return "WHALE" in self.tags
 
 
 class DailyOptionsSummary(BaseModel):

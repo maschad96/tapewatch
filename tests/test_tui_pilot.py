@@ -50,7 +50,7 @@ async def test_tui_live_e2e_add_remove_filter_and_screenshot(tmp_path: Path) -> 
         await pilot.pause(0.1)
         assert app.active_ticker is None
 
-        # Test sentiment filter cycling (ALL -> BULLISH -> BEARISH -> UNUSUAL -> ALL)
+        # Test sentiment filter cycling (ALL -> BULLISH -> BEARISH -> UNUSUAL -> WHALE -> ALL)
         await pilot.press("f")
         assert app.sentiment_filter == SentimentFilter.BULLISH
         await pilot.press("f")
@@ -58,6 +58,14 @@ async def test_tui_live_e2e_add_remove_filter_and_screenshot(tmp_path: Path) -> 
         await pilot.press("f")
         assert app.sentiment_filter == SentimentFilter.UNUSUAL
         await pilot.press("f")
+        assert app.sentiment_filter == SentimentFilter.WHALE
+        await pilot.press("f")
+        assert app.sentiment_filter == SentimentFilter.ALL
+
+        # Test direct 'w' Whale toggle
+        await pilot.press("w")
+        assert app.sentiment_filter == SentimentFilter.WHALE
+        await pilot.press("w")
         assert app.sentiment_filter == SentimentFilter.ALL
 
         # Test zoom toggles (s -> shares only, s -> split, o -> options only, o -> split)
