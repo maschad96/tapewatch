@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import date, datetime
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from rich.text import Text
+from textual import events
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, OptionList, Static
+from textual.widgets import Button, DataTable, Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 from tapewatch.classifier import format_count, format_dollars, format_trade_count
@@ -444,6 +446,158 @@ class SentimentInspector(Static):
         _fmt_leg("PUT ", "bold #e879f9", False)
         self.update(t)
 
+    def show_chain_expiry(
+        self,
+        *,
+        symbol: str,
+        expiration: date,
+        dte: int,
+        expanded: bool,
+        loading: bool,
+        chain: OptionChainSnapshot | None = None,
+        call_ask_bid: tuple[int, int] = (0, 0),
+        put_ask_bid: tuple[int, int] = (0, 0),
+    ) -> None:
+        """Render a 2-line expiration banner summary when an expiry row is highlighted."""
+        exp_lbl = expiration.strftime("%m/%d/%y")
+        t = Text()
+        t.append(f"{symbol} {exp_lbl} ({dte}DTE)  ", style="bold #a855f7")
+        if loading:
+            t.append("[LOADING...]  ", style="bold #f59e0b")
+        elif expanded:
+            t.append("[OPEN]  ", style="bold #22c55e")
+        else:
+            t.append("[COLLAPSED]  ", style="bold #94a3b8")
+
+        if chain is None:
+            t.append(
+                "\nClick this row or press [Enter]/[Space] to expand & load live strikes  ·  "
+                "[+] Expand All  [-] Collapse All  [n] Solo",
+                style="#94a3b8",
+            )
+            self.update(t)
+            return
+
+        if chain.expected_move is not None and chain.expected_move_pct is not None:
+            t.append("ExpMove ", style="#94a3b8")
+            t.append(
+                f"±${chain.expected_move:.2f} (±{chain.expected_move_pct:.1f}%)  ",
+                style="bold #f59e0b",
+            )
+        if chain.max_pain is not None:
+            mp = chain.max_pain
+            mp_s = f"{mp:.0f}" if mp.is_integer() else f"{mp:.1f}"
+            t.append("MaxPain ", style="#94a3b8")
+            t.append(f"${mp_s}  ", style="bold #facc15")
+        if chain.atm_iv is not None:
+            t.append(f"ATM IV {chain.atm_iv * 100:.1f}%  ", style="#e2e8f0")
+        if chain.call_wall_strike is not None:
+            cw_s = (
+                f"{chain.call_wall_strike:.0f}"
+                if chain.call_wall_strike.is_integer()
+                else f"{chain.call_wall_strike:.1f}"
+            )
+            t.append(f"CW:{cw_s}C ", style="#22c55e")
+        if chain.put_wall_strike is not None:
+            pw_s = (
+                f"{chain.put_wall_strike:.0f}"
+                if chain.put_wall_strike.is_integer()
+                else f"{chain.put_wall_strike:.1f}"
+            )
+            t.append(f"PW:{pw_s}P", style="#f43f5e")
+
+        t.append("\nCALLS ", style="bold #38bdf8")
+        t.append(f"@A:{format_count(call_ask_bid[0])} ", style="#22c55e")
+        t.append(f"@B:{format_count(call_ask_bid[1])} ", style="#ef4444")
+        t.append(
+            f"V:{format_count(chain.total_call_vol)} OI:{format_count(chain.total_call_oi)} "
+            f"{format_dollars(chain.total_call_prem)}  |  ",
+            style="#cbd5e1",
+        )
+        t.append("PUTS ", style="bold #e879f9")
+        t.append(f"@A:{format_count(put_ask_bid[0])} ", style="#ef4444")
+        t.append(f"@B:{format_count(put_ask_bid[1])} ", style="#22c55e")
+        t.append(
+            f"V:{format_count(chain.total_put_vol)} OI:{format_count(chain.total_put_oi)} "
+            f"{format_dollars(chain.total_put_prem)}  ·  [Enter/Space] Toggle",
+            style="#cbd5e1",
+        )
+        self.update(t)
+
+
+class ChainDataTable(DataTable[Text]):
+    """Options Chain DataTable where single-clicking an expiration banner row toggles it."""
+
+    async def _on_click(self, event: events.Click) -> None:
+        meta = event.style.meta
+        row_index = meta.get("row")
+        clicked_exp_key = None
+        if isinstance(row_index, int) and 0 <= row_index < len(self.ordered_rows):
+            row_key_obj = self.ordered_rows[row_index].key
+            if isinstance(row_key_obj.value, str) and row_key_obj.value.startswith("exp:"):
+                clicked_exp_key = row_key_obj
+
+        prev_coord = self.cursor_coordinate
+        await super()._on_click(event)
+        if (
+            clicked_exp_key is not None
+            and self.show_cursor
+            and self.cursor_type == "row"
+            and self.cursor_coordinate != prev_coord
+        ):
+            self.post_message(DataTable.RowSelected(self, self.cursor_row, clicked_exp_key))
+
+
+class ExpiryPill(Static):
+    """Compact clickable expiration toggle pill inside the Options Chain expiry bar."""
+
+    class Toggled(Message):
+        def __init__(self, expiration: date) -> None:
+            self.expiration = expiration
+            super().__init__()
+
+    def __init__(self, expiration: date, dte: int, today_year: int) -> None:
+        super().__init__("")
+        self.expiration = expiration
+        self.dte = dte
+        self.today_year = today_year
+        self.set_state(expanded=False, loading=False, active=False)
+
+    def on_click(self) -> None:
+        self.post_message(self.Toggled(self.expiration))
+
+    def set_state(self, *, expanded: bool, loading: bool, active: bool = False) -> None:
+        self.set_class(expanded, "expanded")
+        self.set_class(loading, "loading")
+        self.set_class(active, "active")
+        icon = "⟳" if loading else ("▼" if expanded else "▸")
+        if self.expiration.year == self.today_year or self.dte <= 60:
+            date_lbl = f"{self.expiration.strftime('%m/%d')}({self.dte}d)"
+        else:
+            date_lbl = f"{self.expiration.strftime('%m/%d')}'{self.expiration.strftime('%y')}"
+        style = (
+            "bold #f59e0b"
+            if loading
+            else ("bold #f8fafc" if expanded else "#94a3b8")
+        )
+        self.update(Text(f"{icon}{date_lbl}", style=style))
+
+
+class ExpiryActionPill(Static):
+    """Compact bulk action pill (+All, -None, 1 Solo) in the Options Chain expiry bar."""
+
+    class Triggered(Message):
+        def __init__(self, action: Literal["all", "none", "solo"]) -> None:
+            self.action = action
+            super().__init__()
+
+    def __init__(self, action: Literal["all", "none", "solo"], label: str) -> None:
+        super().__init__(label, classes="expiry-action-pill")
+        self.action = action
+
+    def on_click(self) -> None:
+        self.post_message(self.Triggered(self.action))
+
 
 class AddTickerModal(ModalScreen[list[str] | None]):
     """Modal dialog to validate and add one or more tickers."""
@@ -616,7 +770,8 @@ class HelpModal(ModalScreen[None]):
         legend.append(
             "  a      Add ticker(s)        x / d  Remove ticker\n"
             "  f      Cycle filter         w      Toggle WHALE-only filter\n"
-            "  c      Live Options Chain   , / .  Prev / Next expiration\n"
+            "  c      Live Options Chain   Enter/Space  Expand/Collapse expiry\n"
+            "  + / -  Expand/Collapse ALL  n      Solo one expiry  ,/. Step exp\n"
             "  m      Chain strikes ±15/30 0      Show ALL tickers\n"
             "  1-9    Focus ticker #1-9    [ / ]  Prev / Next ticker\n"
             "  s / o  Zoom Shares/Options  p      Pause / Resume tape\n"

@@ -99,11 +99,63 @@ TickerChip.bear.active {
 }
 
 #chain-stats-bar {
-    height: 2;
+    height: 1;
     background: #0d1524;
-    border-bottom: solid #1e293b;
     padding: 0 1;
     color: #cbd5e1;
+}
+
+#chain-expiry-bar {
+    height: 2;
+    background: #0b1120;
+    padding: 0 1;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-size-horizontal: 1;
+}
+
+ExpiryActionPill {
+    width: auto;
+    height: 1;
+    padding: 0 1;
+    margin: 0 1 0 0;
+    background: #132036;
+    color: #38bdf8;
+    text-style: bold;
+}
+
+ExpiryActionPill:hover {
+    background: #1d3557;
+    color: #f8fafc;
+}
+
+ExpiryPill {
+    width: auto;
+    height: 1;
+    padding: 0 1;
+    margin: 0 1 0 0;
+    background: #111827;
+    color: #94a3b8;
+}
+
+ExpiryPill:hover {
+    background: #1e293b;
+    color: #f8fafc;
+}
+
+ExpiryPill.expanded {
+    background: #271845;
+    color: #f8fafc;
+}
+
+ExpiryPill.expanded.active {
+    background: #3b1f69;
+    color: #ffffff;
+}
+
+ExpiryPill.loading {
+    background: #2b2111;
+    color: #f59e0b;
 }
 
 #chain-split-container {

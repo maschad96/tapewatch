@@ -41,6 +41,9 @@ from tapewatch.providers import DataProvider, YahooProvider, build_provider
 from tapewatch.storage import TapeStorage
 from tapewatch.widgets import (
     AddTickerModal,
+    ChainDataTable,
+    ExpiryActionPill,
+    ExpiryPill,
     HeaderPulseBar,
     HelpModal,
     RemoveTickerModal,
@@ -104,6 +107,11 @@ class TapeWatchApp(App[None]):
         Binding("o", "zoom_options", "Zoom Options"),
         Binding("c", "toggle_chain", "Chain"),
         Binding("escape", "exit_chain", "Back", show=False),
+        Binding("space", "toggle_chain_expiry", "Toggle Exp", show=False),
+        Binding("plus", "chain_expand_all", "Expand All", show=False),
+        Binding("equals_sign", "chain_expand_all", "Expand All", show=False),
+        Binding("minus", "chain_collapse_all", "Collapse All", show=False),
+        Binding("n", "chain_solo_expiry", "One Exp", show=False),
         Binding("comma", "prev_expiration", "Prev Exp", show=False),
         Binding("less_than_sign", "prev_expiration", "Prev Exp", show=False),
         Binding("full_stop", "next_expiration", "Next Exp", show=False),
@@ -184,13 +192,48 @@ class TapeWatchApp(App[None]):
         self.chain_mode: bool = False
         self.chain_zoom: Literal["split", "calls", "puts"] = "split"
         self.chain_symbol: str | None = None
-        self.chain_expiration: date | None = None
+        self.chain_expirations: list[date] = []
+        self.chain_snapshots: dict[date, OptionChainSnapshot] = {}
+        self.chain_expanded: set[date] = set()
+        self.chain_loading_exps: set[date] = set()
+        self.chain_active_exp: date | None = None
         self.chain_strike_window: int | None = CHAIN_STRIKE_WINDOWS[0]
-        self.chain_snapshot: OptionChainSnapshot | None = None
-        self._visible_chain_rows: dict[str, OptionChainRow] = {}
+        self._chain_row_meta: dict[
+            str, tuple[Literal["exp", "strike"], date, OptionChainRow | None]
+        ] = {}
+        self._chain_row_order: list[str] = []
+        self._chain_gen: int = 0
+        self._chain_refresh_cursor: int = 0
+        self._syncing_chain_scroll: bool = False
+        self._chain_expiry_bar_sym: str | None = None
+        self._chain_expiry_bar_exps: tuple[date, ...] = ()
         self._chain_loading: bool = False
         self.last_error: str = ""
         self._bg_tasks: list[asyncio.Task[None]] = []
+
+    @property
+    def chain_expiration(self) -> date | None:
+        if self.chain_active_exp is not None:
+            return self.chain_active_exp
+        if self.chain_expanded:
+            return min(self.chain_expanded)
+        return self.chain_expirations[0] if self.chain_expirations else None
+
+    @chain_expiration.setter
+    def chain_expiration(self, val: date | None) -> None:
+        self.chain_active_exp = val
+
+    @property
+    def chain_snapshot(self) -> OptionChainSnapshot | None:
+        if self.chain_active_exp is not None and self.chain_active_exp in self.chain_snapshots:
+            return self.chain_snapshots[self.chain_active_exp]
+        for exp in self.chain_expirations:
+            if exp in self.chain_expanded and exp in self.chain_snapshots:
+                return self.chain_snapshots[exp]
+        for exp in self.chain_expirations:
+            if exp in self.chain_snapshots:
+                return self.chain_snapshots[exp]
+        return None
 
     @property
     def share_prints(self) -> list[SharePrint]:
@@ -218,13 +261,18 @@ class TapeWatchApp(App[None]):
         with Vertical(id="chain-pane", classes="hidden"):
             yield Static("OPTIONS CHAIN", id="chain-header", classes="pane-header")
             yield Static("", id="chain-stats-bar")
+            yield HorizontalScroll(id="chain-expiry-bar")
             with Horizontal(id="chain-split-container"):
                 with Vertical(id="chain-calls-pane", classes="tape-pane"):
                     yield Static("CALLS CHAIN", id="chain-calls-header", classes="pane-header")
-                    yield DataTable(id="chain-calls-table", cursor_type="row", zebra_stripes=True)
+                    yield ChainDataTable(
+                        id="chain-calls-table", cursor_type="row", zebra_stripes=True
+                    )
                 with Vertical(id="chain-puts-pane", classes="tape-pane"):
                     yield Static("PUTS CHAIN", id="chain-puts-header", classes="pane-header")
-                    yield DataTable(id="chain-puts-table", cursor_type="row", zebra_stripes=True)
+                    yield ChainDataTable(
+                        id="chain-puts-table", cursor_type="row", zebra_stripes=True
+                    )
         yield SentimentInspector(id="inspector")
         yield Footer()
 
@@ -317,6 +365,16 @@ class TapeWatchApp(App[None]):
         )
         self.query_one("#chain-calls-table", DataTable).add_columns(*chain_cols)
         self.query_one("#chain-puts-table", DataTable).add_columns(*chain_cols)
+        self.watch(
+            self.query_one("#chain-calls-table", DataTable),
+            "scroll_y",
+            self._on_calls_chain_scroll,
+        )
+        self.watch(
+            self.query_one("#chain-puts-table", DataTable),
+            "scroll_y",
+            self._on_puts_chain_scroll,
+        )
 
     async def _rebuild_watchlist_strip(self) -> None:
         strip = self.query_one("#watchlist-strip", HorizontalScroll)
@@ -423,9 +481,7 @@ class TapeWatchApp(App[None]):
                 if opt_prints:
                     self._ingest_options(opt_prints, persist=True)
                 if self.chain_mode and self.chain_symbol:
-                    await self._load_chain(
-                        self.chain_symbol, self.chain_expiration, center_atm=False
-                    )
+                    await self._refresh_open_chain_expirations(force=False)
 
             self.last_error = ""
             self._sync_stats_to_snapshots()
@@ -741,10 +797,14 @@ class TapeWatchApp(App[None]):
         return True
 
     def _tick_clock(self) -> None:
+        if not self.is_running or len(self.screen_stack) != 1:
+            return
         self._render_header()
 
     def _flush_dirty_ui(self) -> None:
         """Coalesce WS bursts at 4Hz, auto-load older day history on scroll, & resume at top."""
+        if not self.is_running or len(self.screen_stack) != 1:
+            return
         sh_table = self.query_one("#shares-table", DataTable)
         op_table = self.query_one("#options-table", DataTable)
         resumed = False
@@ -1226,17 +1286,18 @@ class TapeWatchApp(App[None]):
 
     def _render_inspector(self) -> None:
         insp = self.query_one("#inspector", SentimentInspector)
-        if self.chain_mode and self.chain_snapshot is not None:
-            focused_tbl = (
-                self.query_one("#chain-puts-table", DataTable)
-                if self.chain_zoom == "puts"
-                else self.query_one("#chain-calls-table", DataTable)
-            )
-            if 0 <= focused_tbl.cursor_row < len(self._visible_chain_rows):
-                keys = list(self._visible_chain_rows.keys())
-                row = self._visible_chain_rows[keys[focused_tbl.cursor_row]]
-                self._show_chain_row_in_inspector(self.chain_snapshot, row)
-                return
+        if self.chain_mode and self.chain_expirations:
+            focused_tbl = self._active_chain_table()
+            if 0 <= focused_tbl.cursor_row < len(self._chain_row_order):
+                rkey = self._chain_row_order[focused_tbl.cursor_row]
+                meta = self._chain_row_meta.get(rkey)
+                if meta is not None:
+                    meta_kind, exp, row = meta
+                    if meta_kind == "strike" and row is not None and exp in self.chain_snapshots:
+                        self._show_chain_row_in_inspector(self.chain_snapshots[exp], row)
+                        return
+                    self._show_chain_expiry_in_inspector(exp)
+                    return
         if self._inspected_item is not None:
             kind, key = self._inspected_item
             if kind == "share" and key in self._visible_shares:
@@ -1252,7 +1313,49 @@ class TapeWatchApp(App[None]):
         day_summary = self._compute_daily_options_summary(self.active_ticker)
         insp.show_ticker_summary(snap, self.active_ticker, day_summary=day_summary)
 
-    # ---- Live Options Chain View (Split CALLS | PUTS Panes) ----
+    # ---- Live Options Chain View (Split CALLS | PUTS Multi-Expiry Accordion) ----
+
+    def _active_chain_table(self) -> DataTable[Text]:
+        puts_tbl = self.query_one("#chain-puts-table", ChainDataTable)
+        calls_tbl = self.query_one("#chain-calls-table", ChainDataTable)
+        if self.chain_zoom == "puts" or self.focused is puts_tbl:
+            return puts_tbl
+        return calls_tbl
+
+    def _on_calls_chain_scroll(self, y: float) -> None:
+        if not self.chain_mode or self._syncing_chain_scroll:
+            return
+        puts_tbl = self.query_one("#chain-puts-table", DataTable)
+        if abs(puts_tbl.scroll_y - y) > 0.01:
+            self._syncing_chain_scroll = True
+            try:
+                puts_tbl.scroll_to(y=y, animate=False, force=True, immediate=True)
+            finally:
+                self._syncing_chain_scroll = False
+
+    def _on_puts_chain_scroll(self, y: float) -> None:
+        if not self.chain_mode or self._syncing_chain_scroll:
+            return
+        calls_tbl = self.query_one("#chain-calls-table", DataTable)
+        if abs(calls_tbl.scroll_y - y) > 0.01:
+            self._syncing_chain_scroll = True
+            try:
+                calls_tbl.scroll_to(y=y, animate=False, force=True, immediate=True)
+            finally:
+                self._syncing_chain_scroll = False
+
+    def _reset_chain_for_symbol(self, symbol: str) -> int:
+        self._chain_gen += 1
+        self.chain_symbol = symbol
+        self.chain_expirations = []
+        self.chain_snapshots.clear()
+        self.chain_expanded.clear()
+        self.chain_loading_exps.clear()
+        self.chain_active_exp = None
+        self._chain_row_meta.clear()
+        self._chain_row_order.clear()
+        self._chain_refresh_cursor = 0
+        return self._chain_gen
 
     def _leg_ask_bid_volumes(self, leg: OptionChainLeg | None) -> tuple[int, int]:
         """Return (ask_contracts, bid_contracts) for a contract today."""
@@ -1272,6 +1375,18 @@ class TapeWatchApp(App[None]):
                 bid_v += rem
         return ask_v, bid_v
 
+    def _chain_ask_bid_totals(self, chain: OptionChainSnapshot) -> tuple[int, int, int, int]:
+        """Return (call_ask, call_bid, put_ask, put_bid) across one expiration snapshot."""
+        c_ask = c_bid = p_ask = p_bid = 0
+        for r in chain.rows:
+            ca, cb = self._leg_ask_bid_volumes(r.call)
+            pa, pb = self._leg_ask_bid_volumes(r.put)
+            c_ask += ca
+            c_bid += cb
+            p_ask += pa
+            p_bid += pb
+        return c_ask, c_bid, p_ask, p_bid
+
     def _show_chain_row_in_inspector(
         self, chain: OptionChainSnapshot, row: OptionChainRow
     ) -> None:
@@ -1280,6 +1395,28 @@ class TapeWatchApp(App[None]):
             row,
             call_ask_bid=self._leg_ask_bid_volumes(row.call),
             put_ask_bid=self._leg_ask_bid_volumes(row.put),
+        )
+
+    def _show_chain_expiry_in_inspector(self, exp: date) -> None:
+        sym = self.chain_symbol or ""
+        today_et = resolve_trading_day()
+        dte = max(0, (exp - today_et).days)
+        chain = self.chain_snapshots.get(exp)
+        c_ab = (0, 0)
+        p_ab = (0, 0)
+        if chain is not None:
+            ca, cb, pa, pb = self._chain_ask_bid_totals(chain)
+            c_ab = (ca, cb)
+            p_ab = (pa, pb)
+        self.query_one("#inspector", SentimentInspector).show_chain_expiry(
+            symbol=sym,
+            expiration=exp,
+            dte=dte,
+            expanded=exp in self.chain_expanded,
+            loading=exp in self.chain_loading_exps,
+            chain=chain,
+            call_ask_bid=c_ab,
+            put_ask_bid=p_ab,
         )
 
     def _resolve_chain_symbol(self) -> str | None:
@@ -1304,37 +1441,212 @@ class TapeWatchApp(App[None]):
         calls_p.set_class(self.chain_zoom == "puts", "hidden")
         puts_p.set_class(self.chain_zoom == "calls", "hidden")
 
-    async def _load_chain(
-        self,
-        symbol: str,
-        expiration: date | None = None,
-        *,
-        center_atm: bool = True,
-    ) -> None:
+    async def _rebuild_expiry_bar(self) -> None:
+        """Mount clickable bulk buttons (+All, -None, 1 Solo) and one pill per expiration."""
+        bar = self.query_one("#chain-expiry-bar", HorizontalScroll)
+        exps_tuple = tuple(self.chain_expirations)
+        if (
+            self._chain_expiry_bar_sym == self.chain_symbol
+            and self._chain_expiry_bar_exps == exps_tuple
+        ):
+            self._refresh_expiry_pills()
+            return
+
+        await bar.remove_children()
+        self._chain_expiry_bar_sym = self.chain_symbol
+        self._chain_expiry_bar_exps = exps_tuple
+        if not self.chain_expirations:
+            return
+
+        today_et = resolve_trading_day()
+        await bar.mount(ExpiryActionPill("all", "+All"))
+        await bar.mount(ExpiryActionPill("none", "-None"))
+        await bar.mount(ExpiryActionPill("solo", "1 Solo"))
+        for exp in self.chain_expirations:
+            dte = max(0, (exp - today_et).days)
+            pill = ExpiryPill(exp, dte, today_et.year)
+            pill.set_state(
+                expanded=exp in self.chain_expanded,
+                loading=exp in self.chain_loading_exps,
+                active=exp == self.chain_active_exp,
+            )
+            await bar.mount(pill)
+
+    def _refresh_expiry_pills(self) -> None:
+        for pill in self.query("#chain-expiry-bar ExpiryPill"):
+            if isinstance(pill, ExpiryPill):
+                pill.set_state(
+                    expanded=pill.expiration in self.chain_expanded,
+                    loading=pill.expiration in self.chain_loading_exps,
+                    active=pill.expiration == self.chain_active_exp,
+                )
+
+    async def _load_chain_initial(self, symbol: str) -> None:
+        """Load initial nearest expiration and full list of available expirations for symbol."""
+        gen = self._reset_chain_for_symbol(symbol)
         self._chain_loading = True
-        self._render_chain_loading(symbol, expiration)
+        self._render_chain_loading(symbol, None)
+        await self._rebuild_expiry_bar()
         try:
             snap = self.snapshots.get(symbol)
             chain = await self.provider.fetch_option_chain(
-                symbol, expiration=expiration, snapshot=snap
+                symbol, expiration=None, snapshot=snap
             )
         except Exception as exc:
+            if gen != self._chain_gen:
+                return
             self._chain_loading = False
             self.last_error = f"Chain error ({symbol}): {exc}"
             self._render_header()
             self._render_chain_empty(symbol, f"Could not load options chain: {exc}")
             return
 
-        self._chain_loading = False
-        if not self.chain_mode or self.chain_symbol != symbol:
+        if gen != self._chain_gen or not self.chain_mode or self.chain_symbol != symbol:
             return
+        self._chain_loading = False
         if chain is None:
-            self.chain_snapshot = None
             self._render_chain_empty(symbol, f"No listed options chain found for {symbol}.")
             return
-        self.chain_snapshot = chain
-        self.chain_expiration = chain.expiration
-        self._render_chain_pane(center_atm=center_atm)
+
+        self.chain_expirations = list(chain.expirations)
+        self.chain_snapshots[chain.expiration] = chain
+        self.chain_expanded = {chain.expiration}
+        self.chain_active_exp = chain.expiration
+        await self._rebuild_expiry_bar()
+        self._render_chain_pane(focus_exp=chain.expiration, center_atm=True)
+
+    async def _fetch_chain_expirations(
+        self,
+        symbol: str,
+        expirations: list[date],
+        *,
+        gen: int,
+        focus_exp: date | None = None,
+        center_atm: bool = False,
+        focus_row_key: str | None = None,
+        show_loading: bool = True,
+    ) -> None:
+        """Fetch one or many expirations in parallel and merge cleanly into chain_snapshots."""
+        if not expirations or gen != self._chain_gen:
+            return
+        if show_loading:
+            self.chain_loading_exps.update(expirations)
+            self._refresh_expiry_pills()
+            self._render_chain_pane()
+
+        snap = self.snapshots.get(symbol)
+
+        async def _one(exp_d: date) -> OptionChainSnapshot | None:
+            try:
+                return await self.provider.fetch_option_chain(
+                    symbol, expiration=exp_d, snapshot=snap
+                )
+            except Exception:
+                return None
+
+        results = await asyncio.gather(*(_one(e) for e in expirations))
+        if gen != self._chain_gen or not self.chain_mode or self.chain_symbol != symbol:
+            return
+
+        exp_list_changed = False
+        for exp_d, ch in zip(expirations, results, strict=False):
+            self.chain_loading_exps.discard(exp_d)
+            if ch is not None:
+                self.chain_snapshots[ch.expiration] = ch
+                if ch.expirations and list(ch.expirations) != self.chain_expirations:
+                    self.chain_expirations = list(ch.expirations)
+                    exp_list_changed = True
+
+        if exp_list_changed:
+            await self._rebuild_expiry_bar()
+        else:
+            self._refresh_expiry_pills()
+        self._render_chain_pane(
+            focus_exp=focus_exp,
+            center_atm=center_atm,
+            focus_row_key=focus_row_key,
+        )
+
+    async def _refresh_open_chain_expirations(self, *, force: bool = False) -> None:
+        """Refresh expanded expirations without disrupting cursor or scroll position."""
+        symbol = self.chain_symbol
+        if not symbol:
+            return
+        if not self.chain_expirations:
+            await self._load_chain_initial(symbol)
+            return
+        open_exps = [e for e in self.chain_expirations if e in self.chain_expanded]
+        if not open_exps:
+            target = (
+                self.chain_active_exp
+                if self.chain_active_exp in self.chain_expirations
+                else self.chain_expirations[0]
+            )
+            batch = [target]
+        elif force or len(open_exps) <= 6:
+            batch = open_exps
+        else:
+            # Round-robin 6 expirations per 8s poll while always keeping the active expiry live
+            picked: list[date] = []
+            if self.chain_active_exp in open_exps:
+                picked.append(self.chain_active_exp)
+            n = len(open_exps)
+            start = self._chain_refresh_cursor % n
+            for offset in range(n):
+                cand = open_exps[(start + offset) % n]
+                if cand not in picked:
+                    picked.append(cand)
+                    if len(picked) >= 6:
+                        break
+            self._chain_refresh_cursor = (start + 5) % n
+            batch = picked
+
+        await self._fetch_chain_expirations(
+            symbol, batch, gen=self._chain_gen, show_loading=force
+        )
+
+    def _toggle_chain_expiry(
+        self,
+        exp: date,
+        *,
+        scroll_to_exp: bool = False,
+        anchor_banner: bool = False,
+    ) -> None:
+        """Expand or collapse a single expiration while keeping all other open expiries intact."""
+        if not self.chain_mode or not self.chain_symbol or exp not in self.chain_expirations:
+            return
+        banner_key = f"exp:{exp.isoformat()}"
+        self.chain_active_exp = exp
+        if exp in self.chain_expanded:
+            self.chain_expanded.discard(exp)
+            self._refresh_expiry_pills()
+            self._render_chain_pane(focus_row_key=banner_key if anchor_banner else None)
+            self._show_chain_expiry_in_inspector(exp)
+            return
+
+        self.chain_expanded.add(exp)
+        self._refresh_expiry_pills()
+        if exp in self.chain_snapshots:
+            self._render_chain_pane(
+                focus_exp=exp if scroll_to_exp else None,
+                center_atm=scroll_to_exp,
+                focus_row_key=banner_key if (anchor_banner and not scroll_to_exp) else None,
+            )
+        else:
+            self._render_chain_pane(
+                focus_row_key=banner_key if anchor_banner else None,
+            )
+            asyncio.create_task(
+                self._fetch_chain_expirations(
+                    self.chain_symbol,
+                    [exp],
+                    gen=self._chain_gen,
+                    focus_exp=exp if scroll_to_exp else None,
+                    center_atm=scroll_to_exp,
+                    focus_row_key=banner_key if (anchor_banner and not scroll_to_exp) else None,
+                    show_loading=True,
+                )
+            )
 
     def _render_chain_loading(self, symbol: str, expiration: date | None) -> None:
         hdr = Text()
@@ -1354,60 +1666,49 @@ class TapeWatchApp(App[None]):
         self.query_one("#chain-stats-bar", Static).update(Text(msg, style="bold #f59e0b"))
         self.query_one("#chain-calls-table", DataTable).clear(columns=False)
         self.query_one("#chain-puts-table", DataTable).clear(columns=False)
-        self._visible_chain_rows.clear()
+        self._chain_row_meta.clear()
+        self._chain_row_order.clear()
 
-    def _render_chain_pane(self, *, center_atm: bool = False) -> None:
-        chain = self.chain_snapshot
+    def _render_chain_stats_bar(self, focus_exp: date | None = None) -> None:
+        """Render ExpMove, MaxPain, ATM IV, Call/Put Walls & Vol/OI for the focused expiry."""
+        target_exp = focus_exp or self.chain_active_exp
+        chain = (
+            self.chain_snapshots.get(target_exp)
+            if target_exp is not None
+            else None
+        ) or self.chain_snapshot
+        stats = Text()
         if chain is None:
+            if target_exp is not None and self.chain_symbol:
+                today_et = resolve_trading_day()
+                dte = max(0, (target_exp - today_et).days)
+                stats.append(
+                    f"[{target_exp.strftime('%m/%d/%y')} · {dte}DTE]  ",
+                    style="bold #a855f7",
+                )
+            stats.append(
+                "Click any expiry pill or row (Enter/Space) to expand  ·  "
+                "[+] Expand All  [-] Collapse All  [n] One Only",
+                style="#94a3b8",
+            )
+            self.query_one("#chain-stats-bar", Static).update(stats)
             return
 
-        # 1. Header bar: Symbol, live spot, expiration selector, controls
-        snap = self.snapshots.get(chain.symbol)
-        spot = snap.price if (snap is not None and snap.price > 0) else chain.spot_price
-        spot_pct = snap.change_pct if snap is not None else chain.spot_change_pct
-        exp_lbl = chain.expiration.strftime("%m/%d/%y")
-        exp_short = chain.expiration.strftime("%m/%d")
-        exp_idx = (
-            chain.expirations.index(chain.expiration) + 1
-            if chain.expiration in chain.expirations
-            else 1
-        )
-        win_lbl = f"±{self.chain_strike_window}" if self.chain_strike_window else "ALL"
-
-        hdr = Text()
-        hdr.append("OPTIONS CHAIN  ", style="bold #38bdf8")
-        sym_txt = (
-            f"{chain.symbol}* ({chain.source_symbol})"
-            if chain.symbol != chain.source_symbol
-            else chain.symbol
-        )
-        hdr.append(f"{sym_txt} ", style="bold #f8fafc")
-        hdr.append(f"${spot:,.2f} ", style="bold #e2e8f0")
-        hdr.append(f"({spot_pct:+.2f}%)  ", style="#22c55e" if spot_pct >= 0 else "#ef4444")
-        hdr.append("Exp: ", style="#94a3b8")
-        hdr.append(f"{exp_lbl} ({chain.dte}DTE) ", style="bold #a855f7")
-        hdr.append(f"[{exp_idx}/{max(1, len(chain.expirations))}]  ", style="#64748b")
-        hdr.append(
-            f"[,/.] Exp  [m] Strikes:{win_lbl}  [s/o] Zoom C/P  [c/Esc] Tapes",
-            style="#64748b",
-        )
-        self.query_one("#chain-header", Static).update(hdr)
-
-        # 2. Juicy chain intelligence strip: Expected Move, Max Pain, ATM IV, Walls, Vol/OI P/C
-        stats = Text()
+        exp_tag = f"{chain.expiration.strftime('%m/%d')} ({chain.dte}D)"
+        stats.append(f"[{exp_tag}] ", style="bold #a855f7")
         if chain.expected_move is not None and chain.expected_move_pct is not None:
-            stats.append("ExpMove: ", style="#94a3b8")
+            stats.append("ExpMove ", style="#94a3b8")
             stats.append(
-                f"±${chain.expected_move:.2f} (±{chain.expected_move_pct:.1f}%)  ",
+                f"±${chain.expected_move:.2f}(±{chain.expected_move_pct:.1f}%)  ",
                 style="bold #f59e0b",
             )
         if chain.max_pain is not None:
             mp = chain.max_pain
             mp_s = f"{mp:.0f}" if mp.is_integer() else f"{mp:.1f}"
-            stats.append("MaxPain: ", style="#94a3b8")
+            stats.append("MaxPain ", style="#94a3b8")
             stats.append(f"${mp_s}  ", style="bold #facc15")
         if chain.atm_iv is not None:
-            stats.append("ATM IV: ", style="#94a3b8")
+            stats.append("IV ", style="#94a3b8")
             stats.append(f"{chain.atm_iv * 100:.1f}%  ", style="bold #e2e8f0")
         if chain.call_wall_strike is not None:
             cw_s = (
@@ -1415,7 +1716,7 @@ class TapeWatchApp(App[None]):
                 if chain.call_wall_strike.is_integer()
                 else f"{chain.call_wall_strike:.1f}"
             )
-            stats.append("CW: ", style="#94a3b8")
+            stats.append("CW ", style="#94a3b8")
             stats.append(f"{cw_s}C({format_count(chain.call_wall_oi)}) ", style="bold #22c55e")
         if chain.put_wall_strike is not None:
             pw_s = (
@@ -1423,7 +1724,7 @@ class TapeWatchApp(App[None]):
                 if chain.put_wall_strike.is_integer()
                 else f"{chain.put_wall_strike:.1f}"
             )
-            stats.append("PW: ", style="#94a3b8")
+            stats.append("PW ", style="#94a3b8")
             stats.append(f"{pw_s}P({format_count(chain.put_wall_oi)})  ", style="bold #f43f5e")
 
         pc_v = f"{chain.pc_vol_ratio:.2f}" if chain.pc_vol_ratio is not None else "-"
@@ -1431,74 +1732,174 @@ class TapeWatchApp(App[None]):
         stats.append("Vol ", style="#64748b")
         stats.append(f"C:{format_count(chain.total_call_vol)} ", style="#38bdf8")
         stats.append(f"P:{format_count(chain.total_put_vol)} ", style="#e879f9")
-        stats.append(f"({pc_v})  ", style="#94a3b8")
+        stats.append(f"({pc_v}) ", style="#94a3b8")
         stats.append("OI ", style="#64748b")
         stats.append(f"C:{format_count(chain.total_call_oi)} ", style="#38bdf8")
         stats.append(f"P:{format_count(chain.total_put_oi)} ", style="#e879f9")
         stats.append(f"({pc_oi})", style="#94a3b8")
         self.query_one("#chain-stats-bar", Static).update(stats)
 
-        # 3. Compute aggregate @Ask vs @Bid across the whole expiration for Calls & Puts headers
-        all_rows = list(chain.rows)
+    def _render_chain_pane(
+        self,
+        *,
+        focus_exp: date | None = None,
+        center_atm: bool = False,
+        focus_row_key: str | None = None,
+    ) -> None:
+        if not self.chain_symbol or not self.chain_expirations:
+            return
+
+        primary_chain = self.chain_snapshot
+        snap = self.snapshots.get(self.chain_symbol)
+        if snap is not None and snap.price > 0:
+            spot = snap.price
+            spot_pct = snap.change_pct
+            source_sym = snap.tape_symbol
+        elif primary_chain is not None:
+            spot = primary_chain.spot_price
+            spot_pct = primary_chain.spot_change_pct
+            source_sym = primary_chain.source_symbol
+        else:
+            spot = 0.0
+            spot_pct = 0.0
+            source_sym = self.chain_symbol
+
+        n_total = len(self.chain_expirations)
+        n_open = len([e for e in self.chain_expirations if e in self.chain_expanded])
+        win_lbl = f"±{self.chain_strike_window}" if self.chain_strike_window else "ALL"
+
+        # 1. Top Chain Header
+        hdr = Text()
+        hdr.append("OPTIONS CHAIN  ", style="bold #38bdf8")
+        sym_txt = (
+            f"{self.chain_symbol}* ({source_sym})"
+            if self.chain_symbol != source_sym
+            else self.chain_symbol
+        )
+        hdr.append(f"{sym_txt} ", style="bold #f8fafc")
+        if spot > 0:
+            hdr.append(f"${spot:,.2f} ", style="bold #e2e8f0")
+            hdr.append(f"({spot_pct:+.2f}%)  ", style="#22c55e" if spot_pct >= 0 else "#ef4444")
+        hdr.append("Open: ", style="#94a3b8")
+        if n_open == n_total and n_total > 0:
+            hdr.append(f"ALL ({n_open}/{n_total}) ", style="bold #22c55e")
+        elif n_open == 1:
+            only_exp = next(e for e in self.chain_expirations if e in self.chain_expanded)
+            hdr.append(f"1/{n_total} ({only_exp.strftime('%m/%d')}) ", style="bold #a855f7")
+        elif n_open == 0:
+            hdr.append(f"0/{n_total} (collapsed) ", style="bold #f59e0b")
+        else:
+            hdr.append(f"{n_open}/{n_total} exps ", style="bold #a855f7")
+        if self.chain_loading_exps:
+            hdr.append(f"⟳{len(self.chain_loading_exps)} ", style="bold #f59e0b")
+        hdr.append(
+            f"[Enter/Space] Fold  [+/-] All/None  [n] Solo  [m] {win_lbl}  [s/o] C/P  [c] Tapes",
+            style="#64748b",
+        )
+        self.query_one("#chain-header", Static).update(hdr)
+
+        # 2. Focused expiration stats strip
+        self._render_chain_stats_bar(focus_exp or self.chain_active_exp)
+
+        # 3. Aggregate @Ask vs @Bid & Prem across all open expirations for Calls & Puts headers
+        open_loaded = [
+            self.chain_snapshots[e]
+            for e in self.chain_expirations
+            if e in self.chain_expanded and e in self.chain_snapshots
+        ]
+        per_exp_ab: dict[date, tuple[int, int, int, int]] = {}
+        for exp_d, ch in self.chain_snapshots.items():
+            per_exp_ab[exp_d] = self._chain_ask_bid_totals(ch)
+
         tot_c_ask = tot_c_bid = tot_p_ask = tot_p_bid = 0
-        for r in all_rows:
-            ca, cb = self._leg_ask_bid_volumes(r.call)
-            pa, pb = self._leg_ask_bid_volumes(r.put)
+        tot_c_prem = tot_p_prem = 0.0
+        for ch in open_loaded:
+            ca, cb, pa, pb = per_exp_ab[ch.expiration]
             tot_c_ask += ca
             tot_c_bid += cb
             tot_p_ask += pa
             tot_p_bid += pb
+            tot_c_prem += ch.total_call_prem
+            tot_p_prem += ch.total_put_prem
+
+        if n_open == 0:
+            scope_lbl = "0 open"
+        elif n_open == 1:
+            only_e = next(e for e in self.chain_expirations if e in self.chain_expanded)
+            scope_lbl = only_e.strftime("%m/%d")
+        elif n_open == n_total:
+            scope_lbl = f"ALL {n_total} exps"
+        else:
+            scope_lbl = f"{n_open} exps"
 
         c_hdr = Text()
         c_hdr.append("CALLS ", style="bold #38bdf8")
-        c_hdr.append(f"[{chain.symbol} {exp_short}]  ", style="#94a3b8")
-        c_hdr.append(f"@Ask {format_count(tot_c_ask)} ", style="bold #22c55e")
-        c_hdr.append("vs ", style="#64748b")
-        c_hdr.append(f"@Bid {format_count(tot_c_bid)} ", style="bold #ef4444")
-        c_hdr.append(f"· Prem {format_dollars(chain.total_call_prem)}", style="#94a3b8")
+        c_hdr.append(f"[{self.chain_symbol} · {scope_lbl}]  ", style="#94a3b8")
+        if open_loaded:
+            c_hdr.append(f"@Ask {format_count(tot_c_ask)} ", style="bold #22c55e")
+            c_hdr.append("vs ", style="#64748b")
+            c_hdr.append(f"@Bid {format_count(tot_c_bid)} ", style="bold #ef4444")
+            c_hdr.append(f"· Prem {format_dollars(tot_c_prem)}", style="#94a3b8")
+        else:
+            c_hdr.append("Click any expiry pill or row to expand", style="#64748b")
         self.query_one("#chain-calls-header", Static).update(c_hdr)
 
         p_hdr = Text()
         p_hdr.append("PUTS ", style="bold #e879f9")
-        p_hdr.append(f"[{chain.symbol} {exp_short}]  ", style="#94a3b8")
-        p_hdr.append(f"@Ask {format_count(tot_p_ask)} ", style="bold #ef4444")
-        p_hdr.append("vs ", style="#64748b")
-        p_hdr.append(f"@Bid {format_count(tot_p_bid)} ", style="bold #22c55e")
-        p_hdr.append(f"· Prem {format_dollars(chain.total_put_prem)}", style="#94a3b8")
+        p_hdr.append(f"[{self.chain_symbol} · {scope_lbl}]  ", style="#94a3b8")
+        if open_loaded:
+            p_hdr.append(f"@Ask {format_count(tot_p_ask)} ", style="bold #ef4444")
+            p_hdr.append("vs ", style="#64748b")
+            p_hdr.append(f"@Bid {format_count(tot_p_bid)} ", style="bold #22c55e")
+            p_hdr.append(f"· Prem {format_dollars(tot_p_prem)}", style="#94a3b8")
+        else:
+            p_hdr.append("Click any expiry pill or row to expand", style="#64748b")
         self.query_one("#chain-puts-header", Static).update(p_hdr)
 
-        # 4. Slice rows cleanly around ATM strike
-        atm_idx = 0
-        atm_target = chain.atm_strike
-        if all_rows and atm_target is not None:
-            atm_idx = min(range(len(all_rows)), key=lambda i: abs(all_rows[i].strike - atm_target))
-        if self.chain_strike_window is not None and len(all_rows) > self.chain_strike_window * 2:
-            lo = max(0, atm_idx - self.chain_strike_window)
-            hi = min(len(all_rows), atm_idx + self.chain_strike_window + 1)
-            visible_rows = all_rows[lo:hi]
-        else:
-            visible_rows = all_rows
-
+        # 4. Build synchronized accordion rows for BOTH Calls & Puts tables
         calls_tbl = self.query_one("#chain-calls-table", DataTable)
         puts_tbl = self.query_one("#chain-puts-table", DataTable)
-        prev_c_y = calls_tbl.scroll_target_y
-        prev_p_y = puts_tbl.scroll_target_y
-        prev_keys = list(self._visible_chain_rows.keys())
+        prev_y = calls_tbl.scroll_target_y
+        prev_order = list(self._chain_row_order)
         sel_c_key = (
-            prev_keys[calls_tbl.cursor_row]
-            if (0 <= calls_tbl.cursor_row < len(prev_keys))
+            prev_order[calls_tbl.cursor_row]
+            if (0 <= calls_tbl.cursor_row < len(prev_order))
             else None
         )
         sel_p_key = (
-            prev_keys[puts_tbl.cursor_row]
-            if (0 <= puts_tbl.cursor_row < len(prev_keys))
+            prev_order[puts_tbl.cursor_row]
+            if (0 <= puts_tbl.cursor_row < len(prev_order))
             else None
         )
+        today_et = resolve_trading_day()
 
         def _fmt_px(v: float | None) -> str:
             if v is None or v <= 0:
                 return "-"
-            return f"{v:.2f}"
+            return f"{v:.2f}" if v < 100 else f"{v:.1f}"
+
+        def _fmt_cnt(v: int) -> str:
+            if v >= 1_000_000:
+                return f"{v / 1_000_000:.1f}M"
+            if v >= 10_000:
+                return f"{v / 1_000:.0f}K"
+            if v >= 1_000:
+                return f"{v / 1_000:.1f}K"
+            return str(v)
+
+        def _fmt_prem(v: float) -> str:
+            av = abs(v)
+            if av >= 1_000_000_000:
+                return f"${v / 1_000_000_000:.1f}B"
+            if av >= 10_000_000:
+                return f"${v / 1_000_000:.0f}M"
+            if av >= 1_000_000:
+                return f"${v / 1_000_000:.1f}M"
+            if av >= 10_000:
+                return f"${v / 1_000:.0f}K"
+            if av >= 1_000:
+                return f"${v / 1_000:.1f}K"
+            return f"${v:.0f}"
 
         def _fmt_iv(v: float | None) -> str:
             if v is None or v <= 0.001 or v > 10.0:
@@ -1509,6 +1910,78 @@ class TapeWatchApp(App[None]):
             if v is None:
                 return "-"
             return f"{v:+.2f}".replace("+0.", ".").replace("-0.", "-.")
+
+        def _exp_banner_cells(exp_d: date, *, is_call: bool) -> tuple[Text, ...]:
+            is_open = exp_d in self.chain_expanded
+            is_load = exp_d in self.chain_loading_exps
+            dte = max(0, (exp_d - today_et).days)
+            bg = " on #1c2742" if is_open else " on #131b2c"
+            icon = "⟳" if is_load else ("▼" if is_open else "▸")
+            exp_st = (
+                "bold #f59e0b"
+                if is_load
+                else ("bold #c084fc" if is_open else "bold #94a3b8")
+            ) + bg
+            yr_str = f"'{exp_d.strftime('%y')}"
+            ch = self.chain_snapshots.get(exp_d)
+
+            if ch is None:
+                dim = "#64748b" + bg
+                status_txt = "LOAD" if is_load else "···"
+                status_st = ("bold #f59e0b" if is_load else "#475569") + bg
+                return (
+                    Text(f"{icon}{exp_d.strftime('%m/%d')}", style=exp_st),
+                    Text(f"{dte}D", style="#cbd5e1" + bg),
+                    Text(yr_str, style=dim),
+                    Text(status_txt, style=status_st),
+                    Text("-", style=dim),
+                    Text("-", style=dim),
+                    Text("-", style=dim),
+                    Text("-", style=dim),
+                    Text("-", style=dim),
+                    Text("-", style=dim),
+                    Text(yr_str, style=dim),
+                )
+
+            ca, cb, pa, pb = per_exp_ab[exp_d]
+            em_txt = (
+                f"±{ch.expected_move_pct:.1f}%"
+                if ch.expected_move_pct is not None
+                else yr_str
+            )
+            if ch.max_pain is not None:
+                mp = ch.max_pain
+                mp_txt = f"{mp:.0f}*" if mp.is_integer() else f"{mp:.1f}*"
+            else:
+                mp_txt = "-"
+            iv_txt = _fmt_iv(ch.atm_iv)
+
+            if is_call:
+                b_cnt, a_cnt = cb, ca
+                vol_t, oi_t, prem_t = ch.total_call_vol, ch.total_call_oi, ch.total_call_prem
+                b_st = ("bold #f87171" if b_cnt > 0 else "#64748b") + bg
+                a_st = ("bold #4ade80" if a_cnt > 0 else "#64748b") + bg
+                hdr_accent = "bold #38bdf8" + bg
+            else:
+                b_cnt, a_cnt = pb, pa
+                vol_t, oi_t, prem_t = ch.total_put_vol, ch.total_put_oi, ch.total_put_prem
+                b_st = ("bold #4ade80" if b_cnt > 0 else "#64748b") + bg
+                a_st = ("bold #f87171" if a_cnt > 0 else "#64748b") + bg
+                hdr_accent = "bold #e879f9" + bg
+
+            return (
+                Text(f"{icon}{exp_d.strftime('%m/%d')}", style=exp_st),
+                Text(f"{dte}D", style="bold #e2e8f0" + bg),
+                Text(em_txt, style="bold #f59e0b" + bg),
+                Text(mp_txt, style="bold #facc15" + bg),
+                Text(_fmt_cnt(b_cnt) if b_cnt > 0 else "-", style=b_st),
+                Text(_fmt_cnt(a_cnt) if a_cnt > 0 else "-", style=a_st),
+                Text(_fmt_cnt(vol_t), style=hdr_accent),
+                Text(_fmt_cnt(oi_t), style="#cbd5e1" + bg),
+                Text(_fmt_prem(prem_t) if prem_t > 0 else "-", style="bold #e2e8f0" + bg),
+                Text(iv_txt, style="#cbd5e1" + bg),
+                Text(yr_str, style="#94a3b8" + bg),
+            )
 
         def _pane_row_cells(
             strike: float,
@@ -1538,9 +2011,6 @@ class TapeWatchApp(App[None]):
             )
             ask_v, bid_v = self._leg_ask_bid_volumes(leg)
 
-            # Directional @Bid / @Ask coloring:
-            # CALLS: @Ask = Bullish green, @Bid = Bearish red
-            # PUTS : @Ask = Bearish red,   @Bid = Bullish green
             if is_call:
                 bid_st = ("bold #ef4444" if bid_v > ask_v and bid_v > 0 else "#f87171") + bg
                 ask_st = ("bold #22c55e" if ask_v >= bid_v and ask_v > 0 else "#4ade80") + bg
@@ -1564,79 +2034,171 @@ class TapeWatchApp(App[None]):
                 Text(_fmt_px(leg.bid), style=ba_st),
                 Text(_fmt_px(leg.ask), style=ba_st),
                 Text(
-                    format_count(bid_v) if bid_v > 0 else "-",
+                    _fmt_cnt(bid_v) if bid_v > 0 else "-",
                     style=bid_st if bid_v > 0 else "#475569" + bg,
                 ),
                 Text(
-                    format_count(ask_v) if ask_v > 0 else "-",
+                    _fmt_cnt(ask_v) if ask_v > 0 else "-",
                     style=ask_st if ask_v > 0 else "#475569" + bg,
                 ),
-                Text(format_count(leg.volume), style=vol_st),
-                Text(format_count(leg.open_interest), style=oi_st),
-                Text(format_dollars(leg.day_premium) if leg.volume > 0 else "-", style=prem_st),
+                Text(_fmt_cnt(leg.volume), style=vol_st),
+                Text(_fmt_cnt(leg.open_interest), style=oi_st),
+                Text(_fmt_prem(leg.day_premium) if leg.volume > 0 else "-", style=prem_st),
                 Text(_fmt_iv(leg.implied_volatility), style=iv_st),
                 Text(_fmt_delta(leg.delta), style=delta_st),
             )
 
-        atm_visible_idx = 0
+        atm_index_by_exp: dict[date, tuple[int, OptionChainSnapshot, OptionChainRow]] = {}
+        banner_index_by_exp: dict[date, int] = {}
+
         with (
             calls_tbl.prevent(DataTable.RowHighlighted),
             puts_tbl.prevent(DataTable.RowHighlighted),
         ):
             calls_tbl.clear(columns=False)
             puts_tbl.clear(columns=False)
-            self._visible_chain_rows.clear()
-            for idx, r in enumerate(visible_rows):
-                rkey = f"{r.strike:.4f}"
-                self._visible_chain_rows[rkey] = r
-                is_atm = chain.atm_strike is not None and abs(r.strike - chain.atm_strike) < 1e-6
-                if is_atm:
-                    atm_visible_idx = idx
-                is_mp = chain.max_pain is not None and abs(r.strike - chain.max_pain) < 1e-6
-                is_cw = (
-                    chain.call_wall_strike is not None
-                    and abs(r.strike - chain.call_wall_strike) < 1e-6
-                )
-                is_pw = (
-                    chain.put_wall_strike is not None
-                    and abs(r.strike - chain.put_wall_strike) < 1e-6
-                )
-                calls_tbl.add_row(
-                    *_pane_row_cells(
-                        r.strike, r.call, is_call=True, is_atm=is_atm, is_mp=is_mp, is_wall=is_cw
-                    ),
-                    key=rkey,
-                )
-                puts_tbl.add_row(
-                    *_pane_row_cells(
-                        r.strike, r.put, is_call=False, is_atm=is_atm, is_mp=is_mp, is_wall=is_pw
-                    ),
-                    key=rkey,
-                )
+            self._chain_row_meta.clear()
+            self._chain_row_order.clear()
 
-            new_keys = list(self._visible_chain_rows.keys())
-            if center_atm and new_keys:
-                half_h = max(6, (calls_tbl.size.height or 24) // 2 - 2)
-                target_y = max(0, atm_visible_idx - half_h)
+            for exp_d in self.chain_expirations:
+                ekey = f"exp:{exp_d.isoformat()}"
+                banner_idx = len(self._chain_row_order)
+                banner_index_by_exp[exp_d] = banner_idx
+                self._chain_row_meta[ekey] = ("exp", exp_d, None)
+                self._chain_row_order.append(ekey)
+                calls_tbl.add_row(*_exp_banner_cells(exp_d, is_call=True), key=ekey)
+                puts_tbl.add_row(*_exp_banner_cells(exp_d, is_call=False), key=ekey)
+
+                if exp_d not in self.chain_expanded:
+                    continue
+                exp_ch = self.chain_snapshots.get(exp_d)
+                if exp_ch is None or not exp_ch.rows:
+                    continue
+
+                all_rows = list(exp_ch.rows)
+                atm_idx = 0
+                atm_target = exp_ch.atm_strike
+                if atm_target is not None:
+                    atm_idx = min(
+                        range(len(all_rows)),
+                        key=lambda i: abs(all_rows[i].strike - atm_target),
+                    )
+                if (
+                    self.chain_strike_window is not None
+                    and len(all_rows) > self.chain_strike_window * 2
+                ):
+                    lo = max(0, atm_idx - self.chain_strike_window)
+                    hi = min(len(all_rows), atm_idx + self.chain_strike_window + 1)
+                    visible_rows = all_rows[lo:hi]
+                else:
+                    visible_rows = all_rows
+
+                for r in visible_rows:
+                    rkey = f"strike:{exp_d.isoformat()}:{r.strike:.4f}"
+                    row_pos = len(self._chain_row_order)
+                    self._chain_row_meta[rkey] = ("strike", exp_d, r)
+                    self._chain_row_order.append(rkey)
+                    is_atm = atm_target is not None and abs(r.strike - atm_target) < 1e-6
+                    if is_atm:
+                        atm_index_by_exp[exp_d] = (row_pos, exp_ch, r)
+                    is_mp = exp_ch.max_pain is not None and abs(r.strike - exp_ch.max_pain) < 1e-6
+                    is_cw = (
+                        exp_ch.call_wall_strike is not None
+                        and abs(r.strike - exp_ch.call_wall_strike) < 1e-6
+                    )
+                    is_pw = (
+                        exp_ch.put_wall_strike is not None
+                        and abs(r.strike - exp_ch.put_wall_strike) < 1e-6
+                    )
+                    calls_tbl.add_row(
+                        *_pane_row_cells(
+                            r.strike,
+                            r.call,
+                            is_call=True,
+                            is_atm=is_atm,
+                            is_mp=is_mp,
+                            is_wall=is_cw,
+                        ),
+                        key=rkey,
+                    )
+                    puts_tbl.add_row(
+                        *_pane_row_cells(
+                            r.strike,
+                            r.put,
+                            is_call=False,
+                            is_atm=is_atm,
+                            is_mp=is_mp,
+                            is_wall=is_pw,
+                        ),
+                        key=rkey,
+                    )
+
+            new_order = self._chain_row_order
+            key_to_idx = {k: i for i, k in enumerate(new_order)}
+            target_focus_exp = focus_exp or self.chain_active_exp
+
+            if focus_row_key is not None and focus_row_key in key_to_idx:
+                r_idx = key_to_idx[focus_row_key]
                 for tbl in (calls_tbl, puts_tbl):
-                    tbl.move_cursor(row=atm_visible_idx, animate=False, scroll=False)
+                    tbl.move_cursor(row=r_idx, animate=False, scroll=False)
+                # Keep the banner visible without jumping if already on screen
+                view_h = max(8, (calls_tbl.size.height or 24) - 2)
+                if r_idx < prev_y or r_idx >= prev_y + view_h - 1:
+                    target_y = max(0, r_idx - 2)
+                else:
+                    target_y = int(prev_y)
+                self._syncing_chain_scroll = True
+                for tbl in (calls_tbl, puts_tbl):
                     tbl.call_after_refresh(
                         tbl.scroll_to, y=target_y, animate=False, force=True, immediate=True
                     )
-                self._show_chain_row_in_inspector(chain, visible_rows[atm_visible_idx])
+                self._syncing_chain_scroll = False
+            elif center_atm and target_focus_exp in atm_index_by_exp:
+                atm_pos, atm_ch, atm_row = atm_index_by_exp[target_focus_exp]
+                half_h = max(6, (calls_tbl.size.height or 24) // 2 - 2)
+                target_y = max(0, atm_pos - half_h)
+                self._syncing_chain_scroll = True
+                for tbl in (calls_tbl, puts_tbl):
+                    tbl.move_cursor(row=atm_pos, animate=False, scroll=False)
+                    tbl.call_after_refresh(
+                        tbl.scroll_to, y=target_y, animate=False, force=True, immediate=True
+                    )
+                self._syncing_chain_scroll = False
+                self._show_chain_row_in_inspector(atm_ch, atm_row)
+            elif focus_exp is not None and focus_exp in banner_index_by_exp:
+                b_idx = banner_index_by_exp[focus_exp]
+                target_y = max(0, b_idx - 1)
+                self._syncing_chain_scroll = True
+                for tbl in (calls_tbl, puts_tbl):
+                    tbl.move_cursor(row=b_idx, animate=False, scroll=False)
+                    tbl.call_after_refresh(
+                        tbl.scroll_to, y=target_y, animate=False, force=True, immediate=True
+                    )
+                self._syncing_chain_scroll = False
+                self._show_chain_expiry_in_inspector(focus_exp)
             else:
-                if sel_c_key and sel_c_key in new_keys:
-                    calls_tbl.move_cursor(
-                        row=new_keys.index(sel_c_key), animate=False, scroll=False
-                    )
-                    calls_tbl.scroll_to(y=prev_c_y, animate=False, force=True, immediate=True)
-                if sel_p_key and sel_p_key in new_keys:
-                    puts_tbl.move_cursor(
-                        row=new_keys.index(sel_p_key), animate=False, scroll=False
-                    )
-                    puts_tbl.scroll_to(y=prev_p_y, animate=False, force=True, immediate=True)
+                self._syncing_chain_scroll = True
+                if sel_c_key and sel_c_key in key_to_idx:
+                    calls_tbl.move_cursor(row=key_to_idx[sel_c_key], animate=False, scroll=False)
+                if sel_p_key and sel_p_key in key_to_idx:
+                    puts_tbl.move_cursor(row=key_to_idx[sel_p_key], animate=False, scroll=False)
+                for tbl in (calls_tbl, puts_tbl):
+                    tbl.scroll_to(y=prev_y, animate=False, force=True, immediate=True)
+                self._syncing_chain_scroll = False
 
     # ---- Events & Actions ----
+
+    def on_expiry_pill_toggled(self, event: ExpiryPill.Toggled) -> None:
+        expanding = event.expiration not in self.chain_expanded
+        self._toggle_chain_expiry(event.expiration, scroll_to_exp=expanding)
+
+    def on_expiry_action_pill_triggered(self, event: ExpiryActionPill.Triggered) -> None:
+        if event.action == "all":
+            self.action_chain_expand_all()
+        elif event.action == "none":
+            self.action_chain_collapse_all()
+        elif event.action == "solo":
+            self.action_chain_solo_expiry()
 
     def on_ticker_chip_selected(self, event: TickerChip.Selected) -> None:
         self.active_ticker = event.symbol
@@ -1647,11 +2209,9 @@ class TapeWatchApp(App[None]):
                 self._apply_chain_visibility()
                 self._render_all(reset_scroll=True)
             else:
-                self.chain_symbol = event.symbol
-                self.chain_expiration = None
                 self._render_header()
                 self._refresh_chips()
-                asyncio.create_task(self._load_chain(event.symbol, None, center_atm=True))
+                asyncio.create_task(self._load_chain_initial(event.symbol))
             return
         self._render_all(reset_scroll=True)
 
@@ -1659,17 +2219,41 @@ class TapeWatchApp(App[None]):
         if event.button.id == "add-chip-btn":
             self.action_add_ticker()
 
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.data_table.id not in ("chain-calls-table", "chain-puts-table"):
+            return
+        row_key = str(event.row_key.value) if event.row_key else ""
+        meta = self._chain_row_meta.get(row_key)
+        if meta is not None and meta[0] == "exp":
+            self._toggle_chain_expiry(meta[1], anchor_banner=True)
+
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         row_key = str(event.row_key.value) if event.row_key else ""
         insp = self.query_one("#inspector", SentimentInspector)
         if (
             event.data_table.id in ("chain-calls-table", "chain-puts-table")
-            and row_key in self._visible_chain_rows
+            and row_key in self._chain_row_meta
         ):
-            if self.chain_snapshot is not None:
-                self._show_chain_row_in_inspector(
-                    self.chain_snapshot, self._visible_chain_rows[row_key]
-                )
+            # Mirror cursor row horizontally onto the sibling Call/Put pane
+            other_id = (
+                "#chain-puts-table"
+                if event.data_table.id == "chain-calls-table"
+                else "#chain-calls-table"
+            )
+            other_tbl = self.query_one(other_id, DataTable)
+            if 0 <= event.cursor_row < other_tbl.row_count:
+                with other_tbl.prevent(DataTable.RowHighlighted):
+                    other_tbl.move_cursor(row=event.cursor_row, animate=False, scroll=False)
+
+            kind, exp, row = self._chain_row_meta[row_key]
+            if self.chain_active_exp != exp:
+                self.chain_active_exp = exp
+                self._refresh_expiry_pills()
+                self._render_chain_stats_bar(exp)
+            if kind == "strike" and row is not None and exp in self.chain_snapshots:
+                self._show_chain_row_in_inspector(self.chain_snapshots[exp], row)
+            else:
+                self._show_chain_expiry_in_inspector(exp)
         elif event.data_table.id == "shares-table" and row_key in self._visible_shares:
             self._inspected_item = ("share", row_key)
             sh_pr = self._visible_shares[row_key]
@@ -1778,9 +2362,7 @@ class TapeWatchApp(App[None]):
 
     def action_force_refresh(self) -> None:
         if self.chain_mode and self.chain_symbol:
-            asyncio.create_task(
-                self._load_chain(self.chain_symbol, self.chain_expiration, center_atm=False)
-            )
+            asyncio.create_task(self._refresh_open_chain_expirations(force=True))
             self.notify(
                 f"Refreshing live {self.chain_symbol} options chain...", severity="information"
             )
@@ -1790,7 +2372,7 @@ class TapeWatchApp(App[None]):
             self.notify("Reconciling full day shares & options history...", severity="information")
 
     def action_toggle_chain(self) -> None:
-        """Swap both tape panes for the live full-width Options Chain view (or swap back)."""
+        """Swap both tape panes for the live split Calls|Puts Options Chain (or swap back)."""
         if self.chain_mode:
             self.chain_mode = False
             self._apply_chain_visibility()
@@ -1800,14 +2382,17 @@ class TapeWatchApp(App[None]):
         if sym is None:
             self.notify("Add a ticker first to view its options chain.", severity="warning")
             return
-        if self.chain_symbol != sym:
-            self.chain_expiration = None
+        same_symbol = self.chain_symbol == sym and bool(self.chain_expirations)
         self.chain_symbol = sym
         self.chain_mode = True
         self.chain_zoom = "split"
         self._apply_chain_visibility()
         self.query_one("#chain-calls-table", DataTable).focus()
-        asyncio.create_task(self._load_chain(sym, self.chain_expiration, center_atm=True))
+        if same_symbol:
+            self._render_chain_pane()
+            asyncio.create_task(self._refresh_open_chain_expirations(force=False))
+        else:
+            asyncio.create_task(self._load_chain_initial(sym))
 
     def action_exit_chain(self) -> None:
         if self.chain_mode:
@@ -1815,36 +2400,129 @@ class TapeWatchApp(App[None]):
             self._apply_chain_visibility()
             self._render_all(reset_scroll=False)
 
+    def action_toggle_chain_expiry(self) -> None:
+        """Spacebar in Chain Mode: toggle highlighted expiry banner (or fold current section)."""
+        if not self.chain_mode or not self.chain_expirations:
+            return
+        tbl = self._active_chain_table()
+        if 0 <= tbl.cursor_row < len(self._chain_row_order):
+            rkey = self._chain_row_order[tbl.cursor_row]
+            meta = self._chain_row_meta.get(rkey)
+            if meta is not None:
+                kind, exp, _ = meta
+                if kind == "exp":
+                    self._toggle_chain_expiry(exp, anchor_banner=True)
+                    return
+                # Cursor on a strike row -> collapse its parent expiry and park on its banner
+                if exp in self.chain_expanded:
+                    self._toggle_chain_expiry(exp, anchor_banner=True)
+
+    def action_chain_expand_all(self) -> None:
+        """Expand ALL expirations for the current symbol, fetching any uncached ones in parallel."""
+        if not self.chain_mode or not self.chain_symbol or not self.chain_expirations:
+            return
+        self.chain_expanded = set(self.chain_expirations)
+        missing = [e for e in self.chain_expirations if e not in self.chain_snapshots]
+        self._refresh_expiry_pills()
+        self._render_chain_pane()
+        if missing:
+            self.notify(
+                f"Expanding all {len(self.chain_expirations)} {self.chain_symbol} expirations...",
+                severity="information",
+            )
+            asyncio.create_task(
+                self._fetch_chain_expirations(
+                    self.chain_symbol, missing, gen=self._chain_gen, show_loading=True
+                )
+            )
+
+    def action_chain_collapse_all(self) -> None:
+        """Collapse ALL expirations into a scannable full-expiry summary overview."""
+        if not self.chain_mode or not self.chain_expirations:
+            return
+        self.chain_expanded.clear()
+        self._refresh_expiry_pills()
+        focus_key = (
+            f"exp:{self.chain_active_exp.isoformat()}"
+            if self.chain_active_exp in self.chain_expirations
+            else f"exp:{self.chain_expirations[0].isoformat()}"
+        )
+        self._render_chain_pane(focus_row_key=focus_key)
+        if self.chain_active_exp is not None:
+            self._show_chain_expiry_in_inspector(self.chain_active_exp)
+
+    def action_chain_solo_expiry(self) -> None:
+        """Keep ONLY one expiration open (active or nearest), collapsing all others."""
+        if not self.chain_mode or not self.chain_symbol or not self.chain_expirations:
+            return
+        target = (
+            self.chain_active_exp
+            if self.chain_active_exp in self.chain_expirations
+            else self.chain_expirations[0]
+        )
+        self.chain_expanded = {target}
+        self.chain_active_exp = target
+        self._refresh_expiry_pills()
+        if target in self.chain_snapshots:
+            self._render_chain_pane(focus_exp=target, center_atm=True)
+        else:
+            self._render_chain_pane(focus_row_key=f"exp:{target.isoformat()}")
+            asyncio.create_task(
+                self._fetch_chain_expirations(
+                    self.chain_symbol,
+                    [target],
+                    gen=self._chain_gen,
+                    focus_exp=target,
+                    center_atm=True,
+                    show_loading=True,
+                )
+            )
+
+    def _step_chain_expiration(self, delta: int) -> None:
+        if not self.chain_mode or not self.chain_symbol or len(self.chain_expirations) < 2:
+            return
+        exps = self.chain_expirations
+        cur_exp = self.chain_active_exp if self.chain_active_exp in exps else exps[0]
+        nxt = exps[(exps.index(cur_exp) + delta) % len(exps)]
+        self.chain_active_exp = nxt
+        if len(self.chain_expanded) == 1:
+            # Solo-open mode: swap the single open expiration cleanly
+            self.chain_expanded = {nxt}
+            self._refresh_expiry_pills()
+            if nxt in self.chain_snapshots:
+                self._render_chain_pane(focus_exp=nxt, center_atm=True)
+            else:
+                self._render_chain_pane(focus_row_key=f"exp:{nxt.isoformat()}")
+                asyncio.create_task(
+                    self._fetch_chain_expirations(
+                        self.chain_symbol,
+                        [nxt],
+                        gen=self._chain_gen,
+                        focus_exp=nxt,
+                        center_atm=True,
+                        show_loading=True,
+                    )
+                )
+            return
+
+        # Multi-open or all-collapsed mode: jump cursor cleanly to the prev/next expiry banner
+        self._refresh_expiry_pills()
+        self._render_chain_stats_bar(nxt)
+        self._render_chain_pane(focus_row_key=f"exp:{nxt.isoformat()}")
+        self._show_chain_expiry_in_inspector(nxt)
+
     def action_prev_expiration(self) -> None:
-        if not self.chain_mode or self.chain_snapshot is None or not self.chain_symbol:
-            return
-        exps = self.chain_snapshot.expirations
-        if len(exps) < 2:
-            return
-        cur_exp = self.chain_snapshot.expiration
-        cur = exps.index(cur_exp) if cur_exp in exps else 0
-        nxt = exps[(cur - 1) % len(exps)]
-        self.chain_expiration = nxt
-        asyncio.create_task(self._load_chain(self.chain_symbol, nxt, center_atm=True))
+        self._step_chain_expiration(-1)
 
     def action_next_expiration(self) -> None:
-        if not self.chain_mode or self.chain_snapshot is None or not self.chain_symbol:
-            return
-        exps = self.chain_snapshot.expirations
-        if len(exps) < 2:
-            return
-        cur_exp = self.chain_snapshot.expiration
-        cur = exps.index(cur_exp) if cur_exp in exps else 0
-        nxt = exps[(cur + 1) % len(exps)]
-        self.chain_expiration = nxt
-        asyncio.create_task(self._load_chain(self.chain_symbol, nxt, center_atm=True))
+        self._step_chain_expiration(1)
 
     def action_cycle_chain_strikes(self) -> None:
         if not self.chain_mode:
             return
         idx = CHAIN_STRIKE_WINDOWS.index(self.chain_strike_window)
         self.chain_strike_window = CHAIN_STRIKE_WINDOWS[(idx + 1) % len(CHAIN_STRIKE_WINDOWS)]
-        self._render_chain_pane(center_atm=True)
+        self._render_chain_pane(focus_exp=self.chain_active_exp, center_atm=True)
 
     def action_zoom_shares(self) -> None:
         if self.chain_mode:
@@ -1882,11 +2560,9 @@ class TapeWatchApp(App[None]):
             self.active_ticker = sym
             self._inspected_item = None
             if self.chain_mode:
-                self.chain_symbol = sym
-                self.chain_expiration = None
                 self._render_header()
                 self._refresh_chips()
-                asyncio.create_task(self._load_chain(sym, None, center_atm=True))
+                asyncio.create_task(self._load_chain_initial(sym))
                 return
             self._render_all(reset_scroll=True)
 
@@ -1895,11 +2571,9 @@ class TapeWatchApp(App[None]):
             cur = self.tickers.index(self.chain_symbol) if self.chain_symbol in self.tickers else 0
             sym = self.tickers[(cur - 1) % len(self.tickers)]
             self.active_ticker = sym
-            self.chain_symbol = sym
-            self.chain_expiration = None
             self._render_header()
             self._refresh_chips()
-            asyncio.create_task(self._load_chain(sym, None, center_atm=True))
+            asyncio.create_task(self._load_chain_initial(sym))
             return
         order: list[str | None] = [None, *self.tickers]
         cur = order.index(self.active_ticker) if self.active_ticker in order else 0
@@ -1912,11 +2586,9 @@ class TapeWatchApp(App[None]):
             cur = self.tickers.index(self.chain_symbol) if self.chain_symbol in self.tickers else 0
             sym = self.tickers[(cur + 1) % len(self.tickers)]
             self.active_ticker = sym
-            self.chain_symbol = sym
-            self.chain_expiration = None
             self._render_header()
             self._refresh_chips()
-            asyncio.create_task(self._load_chain(sym, None, center_atm=True))
+            asyncio.create_task(self._load_chain_initial(sym))
             return
         order: list[str | None] = [None, *self.tickers]
         cur = order.index(self.active_ticker) if self.active_ticker in order else 0
@@ -1925,7 +2597,16 @@ class TapeWatchApp(App[None]):
         self._render_all(reset_scroll=True)
 
     def action_scroll_top(self) -> None:
-        """Jump both tapes back to row 0 and immediately resume live streaming."""
+        """Jump tapes back to row 0 (or scroll Options Chain to first expiration)."""
+        if self.chain_mode:
+            for tbl in (
+                self.query_one("#chain-calls-table", DataTable),
+                self.query_one("#chain-puts-table", DataTable),
+            ):
+                if tbl.row_count > 0:
+                    tbl.move_cursor(row=0, animate=False, scroll=False)
+                    tbl.scroll_to(y=0, animate=False, force=True, immediate=True)
+            return
         self._shares_scroll_held = False
         self._options_scroll_held = False
         self._shares_display_limit = TABLE_INITIAL_ROWS
@@ -1933,7 +2614,16 @@ class TapeWatchApp(App[None]):
         self._render_all(reset_scroll=True)
 
     def action_scroll_oldest(self) -> None:
-        """Load full trading day history into the active tape(s) and scroll to start of day."""
+        """Load full trading day history into tapes (or jump to bottom of Options Chain)."""
+        if self.chain_mode:
+            for tbl in (
+                self.query_one("#chain-calls-table", DataTable),
+                self.query_one("#chain-puts-table", DataTable),
+            ):
+                if tbl.row_count > 0:
+                    tbl.move_cursor(row=tbl.row_count - 1, animate=False, scroll=False)
+                    tbl.scroll_end(animate=False, immediate=True)
+            return
         self._append_older_shares(step=TABLE_MAX_EXPANDED_ROWS)
         self._append_older_options(step=TABLE_MAX_EXPANDED_ROWS)
         sh_table = self.query_one("#shares-table", DataTable)

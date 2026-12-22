@@ -14,6 +14,7 @@ from tapewatch.classifier import black_scholes_greeks, build_option_chain_snapsh
 from tapewatch.config import Settings
 from tapewatch.models import OptionChainLeg, OptionChainRow
 from tapewatch.providers.yahoo import YahooProvider
+from tapewatch.widgets import ExpiryActionPill, ExpiryPill
 
 
 def test_black_scholes_greeks_parity_and_signs() -> None:
@@ -152,7 +153,7 @@ async def test_live_options_chain_view_toggle_expiry_and_switch_ticker(tmp_path:
         await app._refresh_cycle(initial=True, include_options=False)
         await pilot.pause(0.1)
 
-        # Press 'c' -> swaps both tape panes out for live SPY Options Chain
+        # Press 'c' -> swaps both tape panes out for live SPY Options Chain (1 nearest expiry open)
         await pilot.press("c")
         for _ in range(40):
             await pilot.pause(0.15)
@@ -164,14 +165,77 @@ async def test_live_options_chain_view_toggle_expiry_and_switch_ticker(tmp_path:
         assert not app.query_one("#chain-pane", Vertical).has_class("hidden")
         calls_table = app.query_one("#chain-calls-table", DataTable)
         puts_table = app.query_one("#chain-puts-table", DataTable)
-        assert calls_table.row_count > 10
-        assert puts_table.row_count == calls_table.row_count
+        assert len(app.chain_expirations) >= 3
+        assert len(app.chain_expanded) == 1
+        one_open_rows = calls_table.row_count
+        assert one_open_rows > len(app.chain_expirations) + 10
+        assert puts_table.row_count == one_open_rows
+        assert len(list(app.query("#chain-expiry-bar ExpiryPill"))) == len(app.chain_expirations)
+        assert len(list(app.query("#chain-expiry-bar ExpiryActionPill"))) == 3
         assert "OPTIONS CHAIN" in str(app.query_one("#chain-header", Static).render())
-        assert "MaxPain:" in str(app.query_one("#chain-stats-bar", Static).render())
+        assert "MaxPain" in str(app.query_one("#chain-stats-bar", Static).render())
         assert "@Ask" in str(app.query_one("#chain-calls-header", Static).render())
         assert "@Bid" in str(app.query_one("#chain-calls-header", Static).render())
         assert "@Ask" in str(app.query_one("#chain-puts-header", Static).render())
         assert "@Bid" in str(app.query_one("#chain-puts-header", Static).render())
+
+        # Expand a 2nd and 3rd expiration simultaneously ("some open") via ExpiryPill click
+        second_exp = app.chain_expirations[1]
+        third_exp = app.chain_expirations[2]
+        pills = [p for p in app.query("#chain-expiry-bar ExpiryPill") if isinstance(p, ExpiryPill)]
+        app.post_message(ExpiryPill.Toggled(pills[1].expiration))
+        app.post_message(ExpiryPill.Toggled(pills[2].expiration))
+        for _ in range(40):
+            await pilot.pause(0.15)
+            if second_exp in app.chain_snapshots and third_exp in app.chain_snapshots:
+                break
+        assert len(app.chain_expanded) == 3
+        some_open_rows = calls_table.row_count
+        assert some_open_rows > one_open_rows + 15
+        assert puts_table.row_count == some_open_rows
+
+        # Collapse the 2nd expiry -> 2 still open simultaneously
+        app.post_message(ExpiryPill.Toggled(second_exp))
+        await pilot.pause(0.05)
+        assert len(app.chain_expanded) == 2
+        assert second_exp not in app.chain_expanded
+        assert third_exp in app.chain_expanded
+        assert calls_table.row_count < some_open_rows
+        assert puts_table.row_count == calls_table.row_count
+
+        # Press '-' -> Collapse ALL expirations (exact 1 banner row per expiry)
+        await pilot.press("-")
+        await pilot.pause(0.05)
+        assert len(app.chain_expanded) == 0
+        assert calls_table.row_count == len(app.chain_expirations)
+        assert puts_table.row_count == len(app.chain_expirations)
+
+        # Press 'space' on a collapsed expiry banner row -> expands that single expiry
+        await pilot.press("space")
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if len(app.chain_expanded) == 1 and calls_table.row_count > len(app.chain_expirations):
+                break
+        assert len(app.chain_expanded) == 1
+        assert calls_table.row_count > len(app.chain_expirations) + 5
+
+        # Press '+' -> Expand ALL expirations in parallel ("all open")
+        await pilot.press("+")
+        for _ in range(80):
+            await pilot.pause(0.15)
+            if not app.chain_loading_exps and len(app.chain_snapshots) == len(
+                app.chain_expirations
+            ):
+                break
+        assert len(app.chain_expanded) == len(app.chain_expirations)
+        assert len(app.chain_snapshots) == len(app.chain_expirations)
+        assert calls_table.row_count > some_open_rows
+        assert puts_table.row_count == calls_table.row_count
+
+        # Click '1 Solo' action pill (or 'n') -> back to ONE open expiry cleanly
+        app.post_message(ExpiryActionPill.Triggered("solo"))
+        await pilot.pause(0.05)
+        assert len(app.chain_expanded) == 1
 
         # Test 's' / 'o' pane zoom inside Chain Mode (Calls-only / Puts-only / split)
         calls_pane = app.query_one("#chain-calls-pane", Vertical)
@@ -186,7 +250,7 @@ async def test_live_options_chain_view_toggle_expiry_and_switch_ticker(tmp_path:
         assert not puts_pane.has_class("hidden") and not calls_pane.has_class("hidden")
 
         first_exp = app.chain_expiration
-        # Press '.' -> switches to next expiration
+        # Press '.' in solo-open mode -> switches to next expiration
         await pilot.press(".")
         for _ in range(40):
             await pilot.pause(0.15)
@@ -197,6 +261,7 @@ async def test_live_options_chain_view_toggle_expiry_and_switch_ticker(tmp_path:
                 break
         assert app.chain_snapshot is not None
         assert app.chain_snapshot.expiration != first_exp
+        assert len(app.chain_expanded) == 1
 
         # Press 'm' -> widens strike window (±15 -> ±30)
         prev_window = app.chain_strike_window
@@ -204,7 +269,7 @@ async def test_live_options_chain_view_toggle_expiry_and_switch_ticker(tmp_path:
         await pilot.pause(0.05)
         assert app.chain_strike_window != prev_window
 
-        # Press '2' -> switches live chain directly to NVDA
+        # Press '2' -> switches live chain directly to NVDA (resets to 1 open expiry)
         await pilot.press("2")
         for _ in range(40):
             await pilot.pause(0.15)
@@ -212,7 +277,8 @@ async def test_live_options_chain_view_toggle_expiry_and_switch_ticker(tmp_path:
                 break
         assert app.chain_mode is True
         assert app.chain_snapshot is not None and app.chain_snapshot.symbol == "NVDA"
-        assert calls_table.row_count > 10
+        assert len(app.chain_expanded) == 1
+        assert calls_table.row_count > len(app.chain_expirations) + 10
         assert puts_table.row_count == calls_table.row_count
 
         # Press 'c' -> returns cleanly to dual tapes view
