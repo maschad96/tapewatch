@@ -16,6 +16,7 @@ from tapewatch.classifier import classify_share_print
 from tapewatch.config import resolve_symbol
 from tapewatch.models import (
     MarketSession,
+    OptionChainSnapshot,
     OptionPrint,
     ProviderHealth,
     SharePrint,
@@ -153,3 +154,13 @@ class AlpacaProvider(DataProvider):
         initial: bool = False,
     ) -> list[OptionPrint]:
         return await self._fallback.fetch_options_tape(symbols, snapshots, initial=initial)
+
+    async def fetch_option_chain(
+        self,
+        symbol: str,
+        expiration: date | None = None,
+        snapshot: TickerSnapshot | None = None,
+    ) -> OptionChainSnapshot | None:
+        return await self._fallback.fetch_option_chain(
+            symbol, expiration=expiration, snapshot=snapshot
+        )

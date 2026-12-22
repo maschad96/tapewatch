@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import math
 from datetime import date, datetime
 from typing import Literal
 
 from tapewatch.models import (
     MarketSession,
+    OptionChainLeg,
+    OptionChainRow,
+    OptionChainSnapshot,
     OptionPrint,
     Sentiment,
     SharePrint,
@@ -313,3 +317,168 @@ def format_trade_count(n: int) -> str:
     if n >= 100_000:
         return f"{n / 1_000:.1f}K"
     return f"{n:,}"
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _norm_pdf(x: float) -> float:
+    return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
+
+
+def black_scholes_greeks(
+    *,
+    spot: float,
+    strike: float,
+    dte: int,
+    iv: float | None,
+    contract_type: Literal["CALL", "PUT"],
+    rate: float = 0.045,
+) -> tuple[float | None, float | None, float | None]:
+    """Compute (delta, gamma, daily_theta) via Black-Scholes when provider omits Greeks."""
+    if spot <= 0 or strike <= 0 or iv is None or iv <= 0.001 or iv > 10.0:
+        return None, None, None
+    t = max(float(dte), 0.15) / 365.0
+    sqrt_t = math.sqrt(t)
+    denom = iv * sqrt_t
+    if denom <= 1e-9:
+        return None, None, None
+    d1 = (math.log(spot / strike) + (rate + 0.5 * iv * iv) * t) / denom
+    d2 = d1 - denom
+    pdf_d1 = _norm_pdf(d1)
+    gamma = pdf_d1 / (spot * denom)
+    disc = math.exp(-rate * t)
+    if contract_type == "CALL":
+        delta = _norm_cdf(d1)
+        theta_yr = -(spot * pdf_d1 * iv) / (2.0 * sqrt_t) - rate * strike * disc * _norm_cdf(d2)
+    else:
+        delta = _norm_cdf(d1) - 1.0
+        theta_yr = -(spot * pdf_d1 * iv) / (2.0 * sqrt_t) + rate * strike * disc * _norm_cdf(-d2)
+    return round(delta, 3), round(gamma, 4), round(theta_yr / 365.0, 4)
+
+
+def compute_max_pain(rows: list[OptionChainRow]) -> float | None:
+    """Return the expiration strike minimizing total ITM Call + Put open-interest payout."""
+    if not rows:
+        return None
+    strike_oi: list[tuple[float, int, int]] = [
+        (
+            r.strike,
+            r.call.open_interest if r.call else 0,
+            r.put.open_interest if r.put else 0,
+        )
+        for r in rows
+    ]
+    if all(coi == 0 and poi == 0 for _, coi, poi in strike_oi):
+        return None
+    best_strike: float | None = None
+    best_pain = float("inf")
+    for cand, _, _ in strike_oi:
+        pain = 0.0
+        for st, coi, poi in strike_oi:
+            if coi > 0 and cand > st:
+                pain += (cand - st) * coi
+            if poi > 0 and st > cand:
+                pain += (st - cand) * poi
+        if pain < best_pain:
+            best_pain = pain
+            best_strike = cand
+    return best_strike
+
+
+def build_option_chain_snapshot(
+    *,
+    symbol: str,
+    source_symbol: str,
+    spot_price: float,
+    spot_change_pct: float,
+    expiration: date,
+    expirations: list[date],
+    calls: list[OptionChainLeg],
+    puts: list[OptionChainLeg],
+    today: date | None = None,
+) -> OptionChainSnapshot:
+    """Pair calls & puts by strike and compute Max Pain, Expected Move, ATM IV, and OI walls."""
+    ref_day = today or datetime.now().date()
+    dte = max(0, (expiration - ref_day).days)
+
+    call_map = {c.strike: c for c in calls}
+    put_map = {p.strike: p for p in puts}
+    strikes = sorted(set(call_map) | set(put_map))
+    rows = [
+        OptionChainRow(strike=k, call=call_map.get(k), put=put_map.get(k))
+        for k in strikes
+    ]
+
+    tot_cv = sum(c.volume for c in calls)
+    tot_pv = sum(p.volume for p in puts)
+    tot_coi = sum(c.open_interest for c in calls)
+    tot_poi = sum(p.open_interest for p in puts)
+    tot_cprem = round(sum(c.day_premium for c in calls), 2)
+    tot_pprem = round(sum(p.day_premium for p in puts), 2)
+
+    atm_row = (
+        min(rows, key=lambda r: abs(r.strike - spot_price)) if (rows and spot_price > 0) else None
+    )
+    atm_strike = atm_row.strike if atm_row else None
+    atm_iv: float | None = None
+    exp_move: float | None = None
+    exp_move_pct: float | None = None
+    if atm_row is not None:
+        ivs = [
+            leg.implied_volatility
+            for leg in (atm_row.call, atm_row.put)
+            if leg is not None and leg.implied_volatility and 0.005 < leg.implied_volatility < 10.0
+        ]
+        if ivs:
+            atm_iv = sum(ivs) / len(ivs)
+        c_mid = atm_row.call.mid if atm_row.call else 0.0
+        p_mid = atm_row.put.mid if atm_row.put else 0.0
+        if c_mid > 0 and p_mid > 0:
+            # Standard straddle expected move (~85% of ATM straddle or exact straddle)
+            exp_move = round(c_mid + p_mid, 2)
+            if spot_price > 0:
+                exp_move_pct = round(exp_move / spot_price * 100.0, 2)
+
+    # Call Wall (highest call OI at/above 95% spot) & Put Wall (highest put OI at/below 105% spot)
+    call_wall_leg = max(
+        [c for c in calls if spot_price <= 0 or c.strike >= spot_price * 0.95] or calls,
+        key=lambda c: c.open_interest,
+        default=None,
+    )
+    put_wall_leg = max(
+        [p for p in puts if spot_price <= 0 or p.strike <= spot_price * 1.05] or puts,
+        key=lambda p: p.open_interest,
+        default=None,
+    )
+
+    return OptionChainSnapshot(
+        symbol=symbol,
+        source_symbol=source_symbol,
+        spot_price=spot_price,
+        spot_change_pct=spot_change_pct,
+        expiration=expiration,
+        dte=dte,
+        expirations=tuple(sorted(set(expirations))),
+        rows=tuple(rows),
+        total_call_vol=tot_cv,
+        total_put_vol=tot_pv,
+        total_call_oi=tot_coi,
+        total_put_oi=tot_poi,
+        total_call_prem=tot_cprem,
+        total_put_prem=tot_pprem,
+        atm_strike=atm_strike,
+        atm_iv=atm_iv,
+        expected_move=exp_move,
+        expected_move_pct=exp_move_pct,
+        max_pain=compute_max_pain(rows),
+        call_wall_strike=(
+            call_wall_leg.strike if (call_wall_leg and call_wall_leg.open_interest > 0) else None
+        ),
+        call_wall_oi=call_wall_leg.open_interest if call_wall_leg else 0,
+        put_wall_strike=(
+            put_wall_leg.strike if (put_wall_leg and put_wall_leg.open_interest > 0) else None
+        ),
+        put_wall_oi=put_wall_leg.open_interest if put_wall_leg else 0,
+    )

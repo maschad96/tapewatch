@@ -19,12 +19,19 @@ from typing import Any, Literal
 import httpx
 import websockets
 
-from tapewatch.classifier import classify_option_print, classify_share_print
+from tapewatch.classifier import (
+    black_scholes_greeks,
+    build_option_chain_snapshot,
+    classify_option_print,
+    classify_share_print,
+)
 from tapewatch.config import SymbolSpec, resolve_symbol
 from tapewatch.models import (
     ET,
     DailyOptionsLedger,
     MarketSession,
+    OptionChainLeg,
+    OptionChainSnapshot,
     OptionPrint,
     ProviderHealth,
     SharePrint,
@@ -149,6 +156,7 @@ class YahooProvider(DataProvider):
         self._prev_ext_time: dict[str, int] = {}
         self._prev_opt_vol: dict[str, int] = {}
         self._seeded_opt_symbols: set[str] = set()
+        self._exp_ts_map: dict[tuple[str, date], int] = {}
         self._day_ledger = DailyOptionsLedger()
         self._ws_connected: bool = False
 
@@ -813,6 +821,144 @@ class YahooProvider(DataProvider):
         merged = [p for batch in batches for p in batch]
         merged.sort(key=lambda p: (p.timestamp, p.premium), reverse=True)
         return merged
+
+    async def fetch_option_chain(
+        self,
+        symbol: str,
+        expiration: date | None = None,
+        snapshot: TickerSnapshot | None = None,
+    ) -> OptionChainSnapshot | None:
+        """Fetch complete live options chain (all strikes & Greeks) for one symbol & expiry."""
+        spec = resolve_symbol(symbol)
+        encoded = urllib.parse.quote(spec.tape_symbol, safe="")
+        params: dict[str, str] | None = None
+        if expiration is not None:
+            exp_ts = self._exp_ts_map.get((spec.tape_symbol, expiration))
+            if exp_ts is not None:
+                params = {"date": str(exp_ts)}
+
+        async with self._sem:
+            data = await self._get_json(
+                f"https://query2.finance.yahoo.com/v7/finance/options/{encoded}",
+                params,
+            )
+
+        results = data.get("optionChain", {}).get("result") or []
+        if not results:
+            return None
+        res = results[0]
+        exp_timestamps: list[int] = [
+            int(e) for e in (res.get("expirationDates") or []) if int(e) > 0
+        ]
+        expirations: list[date] = []
+        for ts_val in exp_timestamps:
+            d_val = datetime.fromtimestamp(ts_val, tz=UTC).date()
+            self._exp_ts_map[(spec.tape_symbol, d_val)] = ts_val
+            expirations.append(d_val)
+
+        # If caller requested a specific expiration not yet cached in _exp_ts_map, refetch it now
+        if expiration is not None and params is None:
+            mapped_ts = self._exp_ts_map.get((spec.tape_symbol, expiration))
+            if mapped_ts is not None:
+                async with self._sem:
+                    data = await self._get_json(
+                        f"https://query2.finance.yahoo.com/v7/finance/options/{encoded}",
+                        {"date": str(mapped_ts)},
+                    )
+                results = data.get("optionChain", {}).get("result") or []
+                if not results:
+                    return None
+                res = results[0]
+
+        option_sets = res.get("options") or []
+        if not option_sets:
+            return None
+
+        opt_set = option_sets[0]
+        exp_ts_cur = int(opt_set.get("expirationDate") or 0)
+        if exp_ts_cur <= 0:
+            return None
+        exp_day = datetime.fromtimestamp(exp_ts_cur, tz=UTC).date()
+
+        quote = res.get("quote") or {}
+        sess = _map_session(quote.get("marketState"))
+        q_px, _, q_pct = _extract_active_price(quote, sess)
+        spot = (
+            q_px
+            if q_px > 0
+            else (snapshot.price if (snapshot is not None and snapshot.price > 0) else 0.0)
+        )
+        spot_pct = q_pct if q_px > 0 else (snapshot.change_pct if snapshot is not None else 0.0)
+
+        today_et = resolve_trading_day(datetime.now(UTC))
+        dte = max(0, (exp_day - today_et).days)
+
+        def _parse_legs(
+            raw_list: list[dict[str, Any]], ctype: Literal["CALL", "PUT"]
+        ) -> list[OptionChainLeg]:
+            legs: list[OptionChainLeg] = []
+            for c in raw_list:
+                csym = str(c.get("contractSymbol") or "")
+                strike = _pos_float(c.get("strike"))
+                if not csym or strike is None:
+                    continue
+                last_px = _nonneg_float(c.get("lastPrice")) or 0.0
+                bid = _nonneg_float(c.get("bid"))
+                ask = _nonneg_float(c.get("ask"))
+                vol = int(c.get("volume") or 0)
+                oi = int(c.get("openInterest") or 0)
+                iv = _nonneg_float(c.get("impliedVolatility"))
+                chg = float(c.get("change") or 0.0)
+                chg_pct = float(c.get("percentChange") or 0.0)
+                itm = bool(c.get("inTheMoney", False))
+                tr_ts = int(c.get("lastTradeDate") or 0)
+                last_trade = datetime.fromtimestamp(tr_ts, tz=UTC) if tr_ts > 0 else None
+                delta, gamma, theta = black_scholes_greeks(
+                    spot=spot,
+                    strike=strike,
+                    dte=dte,
+                    iv=iv,
+                    contract_type=ctype,
+                )
+                legs.append(
+                    OptionChainLeg(
+                        contract_symbol=csym,
+                        contract_type=ctype,
+                        strike=strike,
+                        expiration=exp_day,
+                        last=last_px,
+                        bid=bid,
+                        ask=ask,
+                        change=chg,
+                        change_pct=chg_pct,
+                        volume=vol,
+                        open_interest=oi,
+                        implied_volatility=iv,
+                        in_the_money=itm,
+                        delta=delta,
+                        gamma=gamma,
+                        theta=theta,
+                        last_trade_ts=last_trade,
+                    )
+                )
+            return legs
+
+        calls = _parse_legs(opt_set.get("calls") or [], "CALL")
+        puts = _parse_legs(opt_set.get("puts") or [], "PUT")
+        if not calls and not puts:
+            return None
+
+        return build_option_chain_snapshot(
+            symbol=spec.display,
+            source_symbol=spec.tape_symbol,
+            spot_price=spot,
+            spot_change_pct=spot_pct,
+            expiration=exp_day,
+            expirations=expirations or [exp_day],
+            calls=calls,
+            puts=puts,
+            today=today_et,
+        )
 
     async def stream_live_shares(
         self,

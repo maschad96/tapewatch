@@ -1,0 +1,204 @@
+"""Unit and live E2E Pilot tests for the live Options Chain view and chain analytics."""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+
+import pytest
+from textual.containers import Horizontal, Vertical
+from textual.widgets import DataTable, Static
+
+from tapewatch.app import TapeWatchApp
+from tapewatch.classifier import black_scholes_greeks, build_option_chain_snapshot, compute_max_pain
+from tapewatch.config import Settings
+from tapewatch.models import OptionChainLeg, OptionChainRow
+from tapewatch.providers.yahoo import YahooProvider
+
+
+def test_black_scholes_greeks_parity_and_signs() -> None:
+    c_delta, c_gamma, c_theta = black_scholes_greeks(
+        spot=100.0, strike=100.0, dte=30, iv=0.30, contract_type="CALL"
+    )
+    p_delta, p_gamma, p_theta = black_scholes_greeks(
+        spot=100.0, strike=100.0, dte=30, iv=0.30, contract_type="PUT"
+    )
+    assert c_delta is not None and p_delta is not None
+    assert 0.50 < c_delta < 0.58
+    assert -0.50 < p_delta < -0.42
+    assert (c_delta - p_delta) == pytest.approx(1.0, abs=0.005)
+    assert c_gamma is not None and c_gamma > 0 and c_gamma == p_gamma
+    assert c_theta is not None and c_theta < 0
+    assert p_theta is not None and p_theta < 0
+
+
+def test_chain_analytics_max_pain_walls_and_expected_move() -> None:
+    exp = date(2026, 12, 26)
+    calls = [
+        OptionChainLeg(
+            contract_symbol="T95C",
+            contract_type="CALL",
+            strike=95.0,
+            expiration=exp,
+            last=6.0,
+            bid=5.9,
+            ask=6.1,
+            volume=100,
+            open_interest=500,
+            implied_volatility=0.35,
+            in_the_money=True,
+        ),
+        OptionChainLeg(
+            contract_symbol="T100C",
+            contract_type="CALL",
+            strike=100.0,
+            expiration=exp,
+            last=2.5,
+            bid=2.4,
+            ask=2.6,
+            volume=1500,
+            open_interest=2000,
+            implied_volatility=0.32,
+        ),
+        OptionChainLeg(
+            contract_symbol="T105C",
+            contract_type="CALL",
+            strike=105.0,
+            expiration=exp,
+            last=0.8,
+            bid=0.75,
+            ask=0.85,
+            volume=400,
+            open_interest=9000,
+            implied_volatility=0.30,
+        ),
+    ]
+    puts = [
+        OptionChainLeg(
+            contract_symbol="T95P",
+            contract_type="PUT",
+            strike=95.0,
+            expiration=exp,
+            last=0.9,
+            bid=0.85,
+            ask=0.95,
+            volume=300,
+            open_interest=8000,
+            implied_volatility=0.36,
+        ),
+        OptionChainLeg(
+            contract_symbol="T100P",
+            contract_type="PUT",
+            strike=100.0,
+            expiration=exp,
+            last=2.3,
+            bid=2.2,
+            ask=2.4,
+            volume=1200,
+            open_interest=3000,
+            implied_volatility=0.34,
+        ),
+        OptionChainLeg(
+            contract_symbol="T105P",
+            contract_type="PUT",
+            strike=105.0,
+            expiration=exp,
+            last=5.8,
+            bid=5.7,
+            ask=5.9,
+            volume=50,
+            open_interest=400,
+            implied_volatility=0.38,
+            in_the_money=True,
+        ),
+    ]
+    snap = build_option_chain_snapshot(
+        symbol="TEST",
+        source_symbol="TEST",
+        spot_price=100.0,
+        spot_change_pct=1.2,
+        expiration=exp,
+        expirations=[exp],
+        calls=calls,
+        puts=puts,
+        today=date(2026, 12, 22),
+    )
+    assert snap.atm_strike == 100.0
+    assert snap.expected_move == pytest.approx(4.80)  # 2.50 mid + 2.30 mid
+    assert snap.expected_move_pct == pytest.approx(4.80)
+    assert snap.atm_iv == pytest.approx(0.33)
+    assert snap.call_wall_strike == 105.0
+    assert snap.call_wall_oi == 9000
+    assert snap.put_wall_strike == 95.0
+    assert snap.put_wall_oi == 8000
+    assert snap.max_pain == 100.0
+    assert compute_max_pain([OptionChainRow(strike=100.0)]) is None
+
+
+@pytest.mark.asyncio
+async def test_live_options_chain_view_toggle_expiry_and_switch_ticker(tmp_path: Path) -> None:
+    settings = Settings(
+        TAPEWATCH_WATCHLIST_PATH=tmp_path / "watchlist.json",
+        TAPEWATCH_DB_PATH=tmp_path / "tape.db",
+    )
+    app = TapeWatchApp(
+        settings=settings,
+        provider=YahooProvider(),
+        tickers_override=["SPY", "NVDA"],
+        enable_background_tasks=False,
+    )
+
+    async with app.run_test(size=(168, 44)) as pilot:
+        await app._refresh_cycle(initial=True, include_options=False)
+        await pilot.pause(0.1)
+
+        # Press 'c' -> swaps both tape panes out for live SPY Options Chain
+        await pilot.press("c")
+        for _ in range(40):
+            await pilot.pause(0.15)
+            if app.chain_snapshot is not None and app.chain_snapshot.symbol == "SPY":
+                break
+
+        assert app.chain_mode is True
+        assert app.query_one("#tapes-container", Horizontal).has_class("hidden")
+        assert not app.query_one("#chain-pane", Vertical).has_class("hidden")
+        chain_table = app.query_one("#chain-table", DataTable)
+        assert chain_table.row_count > 10
+        assert "OPTIONS CHAIN" in str(app.query_one("#chain-header", Static).render())
+        assert "MaxPain:" in str(app.query_one("#chain-stats-bar", Static).render())
+
+        first_exp = app.chain_expiration
+        # Press '.' -> switches to next expiration
+        await pilot.press(".")
+        for _ in range(40):
+            await pilot.pause(0.15)
+            if (
+                app.chain_snapshot is not None
+                and app.chain_snapshot.expiration != first_exp
+            ):
+                break
+        assert app.chain_snapshot is not None
+        assert app.chain_snapshot.expiration != first_exp
+
+        # Press 'm' -> widens strike window (±15 -> ±30)
+        prev_window = app.chain_strike_window
+        await pilot.press("m")
+        await pilot.pause(0.05)
+        assert app.chain_strike_window != prev_window
+
+        # Press '2' -> switches live chain directly to NVDA
+        await pilot.press("2")
+        for _ in range(40):
+            await pilot.pause(0.15)
+            if app.chain_snapshot is not None and app.chain_snapshot.symbol == "NVDA":
+                break
+        assert app.chain_mode is True
+        assert app.chain_snapshot is not None and app.chain_snapshot.symbol == "NVDA"
+        assert chain_table.row_count > 10
+
+        # Press 'c' -> returns cleanly to dual tapes view
+        await pilot.press("c")
+        await pilot.pause(0.05)
+        assert app.chain_mode is False
+        assert not app.query_one("#tapes-container", Horizontal).has_class("hidden")
+        assert app.query_one("#chain-pane", Vertical).has_class("hidden")

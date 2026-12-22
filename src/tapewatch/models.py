@@ -466,3 +466,93 @@ class ProviderHealth(BaseModel):
     message: str
     streaming: bool = False
     tickers_checked: int = 0
+
+
+class OptionChainLeg(BaseModel):
+    """Single Call or Put contract leg inside a live options chain strike row."""
+
+    model_config = ConfigDict(frozen=True)
+
+    contract_symbol: str
+    contract_type: Literal["CALL", "PUT"]
+    strike: float
+    expiration: date
+    last: float = 0.0
+    bid: float | None = None
+    ask: float | None = None
+    change: float = 0.0
+    change_pct: float = 0.0
+    volume: int = 0
+    open_interest: int = 0
+    implied_volatility: float | None = None
+    in_the_money: bool = False
+    delta: float | None = None
+    gamma: float | None = None
+    theta: float | None = None
+    last_trade_ts: datetime | None = None
+
+    @property
+    def mid(self) -> float:
+        if self.bid is not None and self.ask is not None and self.ask > 0:
+            return (self.bid + self.ask) / 2.0
+        return self.last
+
+    @property
+    def day_premium(self) -> float:
+        px = self.last if self.last > 0 else self.mid
+        return round(self.volume * px * 100.0, 2)
+
+    @property
+    def is_unusual(self) -> bool:
+        return self.volume >= 500 and (
+            self.open_interest == 0 or self.volume > self.open_interest * 1.25
+        )
+
+
+class OptionChainRow(BaseModel):
+    """Paired Call + Put legs at a single strike price."""
+
+    model_config = ConfigDict(frozen=True)
+
+    strike: float
+    call: OptionChainLeg | None = None
+    put: OptionChainLeg | None = None
+
+
+class OptionChainSnapshot(BaseModel):
+    """Complete live options chain for one symbol and expiration with chain-wide analytics."""
+
+    symbol: str
+    source_symbol: str
+    spot_price: float
+    spot_change_pct: float = 0.0
+    expiration: date
+    dte: int = 0
+    expirations: tuple[date, ...] = ()
+    rows: tuple[OptionChainRow, ...] = ()
+    fetched_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    # Aggregated chain-wide intelligence for this expiration
+    total_call_vol: int = 0
+    total_put_vol: int = 0
+    total_call_oi: int = 0
+    total_put_oi: int = 0
+    total_call_prem: float = 0.0
+    total_put_prem: float = 0.0
+    atm_strike: float | None = None
+    atm_iv: float | None = None
+    expected_move: float | None = None
+    expected_move_pct: float | None = None
+    max_pain: float | None = None
+    call_wall_strike: float | None = None
+    call_wall_oi: int = 0
+    put_wall_strike: float | None = None
+    put_wall_oi: int = 0
+
+    @property
+    def pc_vol_ratio(self) -> float | None:
+        return (self.total_put_vol / self.total_call_vol) if self.total_call_vol > 0 else None
+
+    @property
+    def pc_oi_ratio(self) -> float | None:
+        return (self.total_put_oi / self.total_call_oi) if self.total_call_oi > 0 else None

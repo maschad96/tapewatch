@@ -19,6 +19,8 @@ from tapewatch.config import parse_ticker_input
 from tapewatch.models import (
     DailyOptionsSummary,
     MarketSession,
+    OptionChainRow,
+    OptionChainSnapshot,
     OptionPrint,
     Sentiment,
     SentimentFilter,
@@ -387,6 +389,47 @@ class SentimentInspector(Static):
             t.append(f"  |  Top Bear: {snap.top_bear_contract}", style="#ef4444")
         self.update(t)
 
+    def show_chain_row(self, chain: OptionChainSnapshot, row: OptionChainRow) -> None:
+        """Render complete Call + Put Greeks, spreads, Vol/OI, and breakevens for one strike."""
+        st_lbl = f"{row.strike:.0f}" if row.strike.is_integer() else f"{row.strike:.2f}"
+        exp_lbl = chain.expiration.strftime("%m/%d")
+        t = Text()
+        t.append(f"{chain.symbol} {exp_lbl} ${st_lbl}  ", style="bold #38bdf8")
+
+        def _fmt_leg(label: str, leg_style: str, is_call: bool) -> None:
+            leg = row.call if is_call else row.put
+            t.append(f"{label}: ", style=leg_style)
+            if leg is None:
+                t.append("—", style="#64748b")
+                return
+            bid_s = f"{leg.bid:.2f}" if leg.bid is not None else "-"
+            ask_s = f"{leg.ask:.2f}" if leg.ask is not None else "-"
+            t.append(f"${leg.last:.2f} ", style="bold #f8fafc")
+            t.append(f"({bid_s}x{ask_s}) ", style="#94a3b8")
+            t.append(
+                f"V:{format_count(leg.volume)}/OI:{format_count(leg.open_interest)} ",
+                style="bold #f59e0b" if leg.is_unusual else "#cbd5e1",
+            )
+            t.append(f"Prem {format_dollars(leg.day_premium)} ", style="#e2e8f0")
+            if leg.implied_volatility and leg.implied_volatility < 10.0:
+                t.append(f"IV {leg.implied_volatility * 100:.1f}% ", style="#cbd5e1")
+            if leg.delta is not None:
+                t.append(f"Δ{leg.delta:+.2f} ", style="#38bdf8" if is_call else "#e879f9")
+            if leg.gamma is not None:
+                t.append(f"Γ{leg.gamma:.3f} ", style="#94a3b8")
+            if leg.theta is not None:
+                t.append(f"Θ{leg.theta:+.2f} ", style="#f87171")
+            mid_px = leg.mid if leg.mid > 0 else leg.last
+            if mid_px > 0:
+                be = (row.strike + mid_px) if is_call else (row.strike - mid_px)
+                t.append(f"BE ${be:.2f}", style="#22c55e" if is_call else "#f87171")
+
+        _fmt_leg("CALL", "bold #38bdf8", True)
+        t.append("\n")
+        t.append(" " * (len(f"{chain.symbol} {exp_lbl} ${st_lbl}  ")))
+        _fmt_leg("PUT ", "bold #e879f9", False)
+        self.update(t)
+
 
 class AddTickerModal(ModalScreen[list[str] | None]):
     """Modal dialog to validate and add one or more tickers."""
@@ -559,11 +602,12 @@ class HelpModal(ModalScreen[None]):
         legend.append(
             "  a      Add ticker(s)        x / d  Remove ticker\n"
             "  f      Cycle filter         w      Toggle WHALE-only filter\n"
-            "  0      Show ALL tickers     1-9    Focus ticker #1-9\n"
-            "  [ / ]  Prev / Next ticker   s / o  Zoom Shares / Options\n"
-            "  p      Pause / Resume tape  t/Home Jump to live top\n"
-            "  e/End  Jump to start of day r      Reconcile full day now\n"
-            "  q      Quit cleanly         (Scrolling down auto-loads older rows)\n",
+            "  c      Live Options Chain   , / .  Prev / Next expiration\n"
+            "  m      Chain strikes ±15/30 0      Show ALL tickers\n"
+            "  1-9    Focus ticker #1-9    [ / ]  Prev / Next ticker\n"
+            "  s / o  Zoom Shares/Options  p      Pause / Resume tape\n"
+            "  t/Home Jump to live top     e/End  Jump to start of day\n"
+            "  r      Reconcile full day   q      Quit cleanly\n",
             style="#e2e8f0",
         )
 

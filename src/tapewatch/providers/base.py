@@ -6,7 +6,13 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable
 from datetime import date
 
-from tapewatch.models import OptionPrint, ProviderHealth, SharePrint, TickerSnapshot
+from tapewatch.models import (
+    OptionChainSnapshot,
+    OptionPrint,
+    ProviderHealth,
+    SharePrint,
+    TickerSnapshot,
+)
 
 
 class DataProvider(ABC):
@@ -56,6 +62,15 @@ class DataProvider(ABC):
         initial: bool = False,
     ) -> list[OptionPrint]:
         """Fetch live options prints (backfill on initial=True, live volume deltas thereafter)."""
+
+    async def fetch_option_chain(
+        self,
+        symbol: str,
+        expiration: date | None = None,
+        snapshot: TickerSnapshot | None = None,
+    ) -> OptionChainSnapshot | None:
+        """Fetch the full live options chain (all strikes) for one symbol and expiration."""
+        return None
 
     async def stream_live_shares(
         self,

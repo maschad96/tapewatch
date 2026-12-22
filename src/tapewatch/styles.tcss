@@ -82,6 +82,30 @@ TickerChip.bear.active {
     padding: 0;
 }
 
+#tapes-container.hidden {
+    display: none;
+}
+
+#chain-pane {
+    width: 100%;
+    height: 1fr;
+    background: #0b1019;
+    border: solid #38bdf8;
+    margin: 0;
+}
+
+#chain-pane.hidden {
+    display: none;
+}
+
+#chain-stats-bar {
+    height: 2;
+    background: #0d1524;
+    border-bottom: solid #1e293b;
+    padding: 0 1;
+    color: #cbd5e1;
+}
+
 .tape-pane {
     width: 1fr;
     height: 100%;

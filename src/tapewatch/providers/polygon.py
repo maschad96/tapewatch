@@ -20,6 +20,7 @@ from tapewatch.models import (
     ET,
     DailyOptionsLedger,
     MarketSession,
+    OptionChainSnapshot,
     OptionPrint,
     ProviderHealth,
     SharePrint,
@@ -256,3 +257,13 @@ class PolygonProvider(DataProvider):
             merged.sort(key=lambda p: (p.timestamp, p.premium), reverse=True)
             return merged
         return await self._fallback.fetch_options_tape(symbols, snapshots, initial=initial)
+
+    async def fetch_option_chain(
+        self,
+        symbol: str,
+        expiration: date | None = None,
+        snapshot: TickerSnapshot | None = None,
+    ) -> OptionChainSnapshot | None:
+        return await self._fallback.fetch_option_chain(
+            symbol, expiration=expiration, snapshot=snapshot
+        )
