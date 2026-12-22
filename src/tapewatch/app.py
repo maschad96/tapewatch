@@ -143,6 +143,9 @@ class TapeWatchApp(App[None]):
         self._last_poll_wall: float = time.time()
         self._paused_shares: list[SharePrint] = []
         self._paused_options: list[OptionPrint] = []
+        self._pending_db_shares: list[SharePrint] = []
+        self._pending_db_options: list[OptionPrint] = []
+        self._db_flush_lock = asyncio.Lock()
         self._visible_shares: dict[str, SharePrint] = {}
         self._visible_options: dict[str, OptionPrint] = {}
         self._rendered_share_keys: list[str] = []
@@ -192,12 +195,13 @@ class TapeWatchApp(App[None]):
         self._setup_tables()
         await self._rebuild_watchlist_strip()
 
-        # Prune multi-day stale history and hydrate ALL of today's persisted prints per ticker
-        self.storage.prune_older_than(keep_days=3)
+        # Prune stale multi-day history off the UI thread and hydrate recent per-symbol today rows
         today_day = resolve_trading_day()
         self._active_day = today_day
-        cached_sh = self.storage.load_shares(self.tickers, limit=100_000, since_day=today_day)
-        cached_op = self.storage.load_options(self.tickers, limit=100_000, since_day=today_day)
+        await asyncio.to_thread(self.storage.prune_older_than, 2)
+        cached_sh, cached_op = await asyncio.to_thread(
+            self._load_startup_cache, list(self.tickers), today_day
+        )
         if cached_sh:
             self._ingest_shares(cached_sh, persist=False)
         if cached_op:
@@ -213,6 +217,32 @@ class TapeWatchApp(App[None]):
         if self._enable_bg:
             self._bg_tasks.append(asyncio.create_task(self._bootstrap_and_poll()))
             self._bg_tasks.append(asyncio.create_task(self._ws_loop()))
+            self._bg_tasks.append(asyncio.create_task(self._db_flush_loop()))
+
+    def _load_startup_cache(
+        self, symbols: list[str], today_day: date
+    ) -> tuple[list[SharePrint], list[OptionPrint]]:
+        per_sym = min(self.settings.max_prints, 2500)
+        sh = self.storage.load_shares_per_symbol(symbols, per_symbol=per_sym, since_day=today_day)
+        op = self.storage.load_options_per_symbol(symbols, per_symbol=per_sym, since_day=today_day)
+        return sh, op
+
+    async def _db_flush_loop(self) -> None:
+        """Batch SQLite writes every 2s off the UI event loop so WAL checkpoints never block."""
+        while True:
+            await asyncio.sleep(2.0)
+            await self._flush_pending_db()
+
+    async def _flush_pending_db(self) -> None:
+        if not self._pending_db_shares and not self._pending_db_options:
+            return
+        async with self._db_flush_lock:
+            sh_batch, self._pending_db_shares = self._pending_db_shares, []
+            op_batch, self._pending_db_options = self._pending_db_options, []
+            if sh_batch:
+                await asyncio.to_thread(self.storage.save_shares, sh_batch)
+            if op_batch:
+                await asyncio.to_thread(self.storage.save_options, op_batch)
 
     async def on_unmount(self) -> None:
         for task in self._bg_tasks:
@@ -221,6 +251,8 @@ class TapeWatchApp(App[None]):
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
         self._bg_tasks.clear()
+        with contextlib.suppress(Exception):
+            await self._flush_pending_db()
         with contextlib.suppress(Exception):
             await self.provider.close()
         with contextlib.suppress(Exception):
@@ -455,44 +487,51 @@ class TapeWatchApp(App[None]):
                 snap.top_bear_contract = st.top_bear_contract
 
     def _store_shares_per_symbol(self, prints: list[SharePrint]) -> None:
+        per_sym_cap = self.settings.max_prints
+        # Fast O(1) prepend path for newest live WebSocket tick (avoids sorting 5,000 rows/tick)
+        if len(prints) == 1:
+            p = prints[0]
+            bucket = self._shares_by_sym.setdefault(p.symbol, [])
+            self._apply_share_to_stats(p)
+            if not bucket or p.timestamp >= bucket[0].timestamp:
+                bucket.insert(0, p)
+            else:
+                bucket.append(p)
+                bucket.sort(key=lambda item: item.timestamp, reverse=True)
+            if len(bucket) > per_sym_cap:
+                old = bucket.pop()
+                self._share_ids.discard(old.id)
+            return
+
         touched: set[str] = set()
-        evicted_any = False
         for p in prints:
             self._shares_by_sym.setdefault(p.symbol, []).append(p)
             self._apply_share_to_stats(p)
             touched.add(p.symbol)
-        per_sym_cap = self.settings.max_prints
         for sym in touched:
             bucket = self._shares_by_sym[sym]
-            bucket.sort(key=lambda p: p.timestamp, reverse=True)
+            bucket.sort(key=lambda item: item.timestamp, reverse=True)
             if len(bucket) > per_sym_cap:
                 evicted = bucket[per_sym_cap:]
                 self._shares_by_sym[sym] = bucket[:per_sym_cap]
                 for old in evicted:
                     self._share_ids.discard(old.id)
-                evicted_any = True
-        if evicted_any:
-            self._recompute_flow_metrics()
 
     def _store_options_per_symbol(self, prints: list[OptionPrint]) -> None:
+        per_sym_cap = self.settings.max_prints
         touched: set[str] = set()
-        evicted_any = False
         for p in prints:
             self._options_by_sym.setdefault(p.symbol, []).append(p)
             self._apply_option_to_stats(p)
             touched.add(p.symbol)
-        per_sym_cap = self.settings.max_prints
         for sym in touched:
             bucket = self._options_by_sym[sym]
-            bucket.sort(key=lambda p: (p.timestamp, p.premium), reverse=True)
+            bucket.sort(key=lambda item: (item.timestamp, item.premium), reverse=True)
             if len(bucket) > per_sym_cap:
                 evicted = bucket[per_sym_cap:]
                 self._options_by_sym[sym] = bucket[:per_sym_cap]
                 for old in evicted:
                     self._option_ids.discard(old.id)
-                evicted_any = True
-        if evicted_any:
-            self._recompute_flow_metrics()
 
     def _ingest_shares(self, prints: list[SharePrint], *, persist: bool) -> None:
         self._roll_trading_day_if_needed()
@@ -506,7 +545,10 @@ class TapeWatchApp(App[None]):
             return
 
         if persist:
-            self.storage.save_shares(fresh)
+            if self._enable_bg:
+                self._pending_db_shares.extend(fresh)
+            else:
+                self.storage.save_shares(fresh)
 
         if self.paused:
             self._paused_shares.extend(fresh)
@@ -526,7 +568,10 @@ class TapeWatchApp(App[None]):
             return
 
         if persist:
-            self.storage.save_options(fresh)
+            if self._enable_bg:
+                self._pending_db_options.extend(fresh)
+            else:
+                self.storage.save_options(fresh)
 
         if self.paused:
             self._paused_options.extend(fresh)

@@ -19,6 +19,8 @@ class TapeStorage:
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("PRAGMA wal_autocheckpoint=1000;")
+        self._conn.execute("PRAGMA journal_size_limit=33554432;")
         self._migrate()
 
     def _migrate(self) -> None:
@@ -50,12 +52,13 @@ class TapeStorage:
         )
         self._conn.commit()
 
-    def prune_older_than(self, keep_days: int = 3) -> None:
-        """Delete stale prints older than ``keep_days`` days without touching today's tape."""
+    def prune_older_than(self, keep_days: int = 2) -> None:
+        """Delete stale prints older than ``keep_days`` days and checkpoint WAL cleanly."""
         cutoff = (datetime.now(UTC) - timedelta(days=keep_days)).isoformat()
         with self._conn:
             self._conn.execute("DELETE FROM share_prints WHERE ts < ?", (cutoff,))
             self._conn.execute("DELETE FROM option_prints WHERE ts < ?", (cutoff,))
+        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
 
     def save_shares(self, prints: list[SharePrint]) -> None:
         if not prints:
@@ -132,6 +135,76 @@ class TapeStorage:
         )
         out: list[OptionPrint] = []
         for (payload,) in cur.fetchall():
+            try:
+                out.append(OptionPrint.model_validate_json(payload))
+            except Exception:
+                continue
+        return out
+
+    def load_recent_per_symbol(
+        self,
+        table: str,
+        symbols: list[str],
+        *,
+        per_symbol: int = 2000,
+        since_day: date | None = None,
+    ) -> list[str]:
+        """Load up to ``per_symbol`` most recent payloads for EVERY symbol fairly."""
+        if not symbols or table not in ("share_prints", "option_prints"):
+            return []
+        placeholders = ",".join("?" for _ in symbols)
+        params: list[object] = list(symbols)
+        since_clause = ""
+        if since_day is not None:
+            start_utc = datetime.combine(since_day, time.min, tzinfo=ET).astimezone(UTC).isoformat()
+            since_clause = " AND ts >= ?"
+            params.append(start_utc)
+        params.append(per_symbol)
+        cur = self._conn.execute(
+            f"""
+            SELECT payload FROM (
+                SELECT payload, ts,
+                       ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY ts DESC) AS rn
+                FROM {table}
+                WHERE symbol IN ({placeholders}){since_clause}
+            )
+            WHERE rn <= ?
+            ORDER BY ts DESC
+            """,
+            tuple(params),
+        )
+        return [row[0] for row in cur.fetchall()]
+
+    def load_shares_per_symbol(
+        self,
+        symbols: list[str],
+        *,
+        per_symbol: int = 2000,
+        since_day: date | None = None,
+    ) -> list[SharePrint]:
+        raw = self.load_recent_per_symbol(
+            "share_prints", symbols, per_symbol=per_symbol, since_day=since_day
+        )
+        out: list[SharePrint] = []
+        for payload in raw:
+            try:
+                out.append(SharePrint.model_validate_json(payload))
+            except Exception:
+                continue
+        return out
+
+    def load_options_per_symbol(
+        self,
+        symbols: list[str],
+        *,
+        per_symbol: int = 2000,
+        since_day: date | None = None,
+    ) -> list[OptionPrint]:
+        raw = self.load_recent_per_symbol(
+            "option_prints", symbols, per_symbol=per_symbol, since_day=since_day
+        )
+        out: list[OptionPrint] = []
+        for payload in raw:
             try:
                 out.append(OptionPrint.model_validate_json(payload))
             except Exception:
