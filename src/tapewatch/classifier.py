@@ -310,6 +310,26 @@ def format_count(n: int) -> str:
     return str(n)
 
 
+def classify_leg_quote_side(
+    price: float, bid: float | None, ask: float | None
+) -> Literal["ASK", "BID", "MID"]:
+    """Classify an option leg's last price against its live NBBO using the exact tape quote rule."""
+    if price <= 0:
+        return "MID"
+    if bid is not None and ask is not None and ask > 0 and ask >= bid:
+        spread = ask - bid
+        mid = (bid + ask) / 2.0
+        eps = max(spread * 0.05, 0.005)
+        if price >= ask - eps or (spread > 0 and price >= mid + spread * 0.15):
+            return "ASK"
+        if bid > 0 and (price <= bid + eps or (spread > 0 and price <= mid - spread * 0.15)):
+            return "BID"
+        return "MID"
+    if ask is not None and ask > 0 and price >= ask:
+        return "ASK"
+    return "MID"
+
+
 def format_trade_count(n: int) -> str:
     """Human-friendly trade count (600 -> '600', 2101 -> '2,101', 125400 -> '125.4K')."""
     if n >= 1_000_000:

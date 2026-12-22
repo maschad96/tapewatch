@@ -106,6 +106,12 @@ TickerChip.bear.active {
     color: #cbd5e1;
 }
 
+#chain-split-container {
+    height: 1fr;
+    width: 100%;
+    padding: 0;
+}
+
 .tape-pane {
     width: 1fr;
     height: 100%;

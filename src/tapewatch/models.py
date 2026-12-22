@@ -490,6 +490,9 @@ class OptionChainLeg(BaseModel):
     gamma: float | None = None
     theta: float | None = None
     last_trade_ts: datetime | None = None
+    bid_volume: int = 0
+    ask_volume: int = 0
+    mid_volume: int = 0
 
     @property
     def mid(self) -> float:

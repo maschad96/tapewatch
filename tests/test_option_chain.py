@@ -162,10 +162,28 @@ async def test_live_options_chain_view_toggle_expiry_and_switch_ticker(tmp_path:
         assert app.chain_mode is True
         assert app.query_one("#tapes-container", Horizontal).has_class("hidden")
         assert not app.query_one("#chain-pane", Vertical).has_class("hidden")
-        chain_table = app.query_one("#chain-table", DataTable)
-        assert chain_table.row_count > 10
+        calls_table = app.query_one("#chain-calls-table", DataTable)
+        puts_table = app.query_one("#chain-puts-table", DataTable)
+        assert calls_table.row_count > 10
+        assert puts_table.row_count == calls_table.row_count
         assert "OPTIONS CHAIN" in str(app.query_one("#chain-header", Static).render())
         assert "MaxPain:" in str(app.query_one("#chain-stats-bar", Static).render())
+        assert "@Ask" in str(app.query_one("#chain-calls-header", Static).render())
+        assert "@Bid" in str(app.query_one("#chain-calls-header", Static).render())
+        assert "@Ask" in str(app.query_one("#chain-puts-header", Static).render())
+        assert "@Bid" in str(app.query_one("#chain-puts-header", Static).render())
+
+        # Test 's' / 'o' pane zoom inside Chain Mode (Calls-only / Puts-only / split)
+        calls_pane = app.query_one("#chain-calls-pane", Vertical)
+        puts_pane = app.query_one("#chain-puts-pane", Vertical)
+        await pilot.press("s")
+        assert puts_pane.has_class("hidden") and not calls_pane.has_class("hidden")
+        await pilot.press("s")
+        assert not puts_pane.has_class("hidden") and not calls_pane.has_class("hidden")
+        await pilot.press("o")
+        assert calls_pane.has_class("hidden") and not puts_pane.has_class("hidden")
+        await pilot.press("o")
+        assert not puts_pane.has_class("hidden") and not calls_pane.has_class("hidden")
 
         first_exp = app.chain_expiration
         # Press '.' -> switches to next expiration
@@ -194,7 +212,8 @@ async def test_live_options_chain_view_toggle_expiry_and_switch_ticker(tmp_path:
                 break
         assert app.chain_mode is True
         assert app.chain_snapshot is not None and app.chain_snapshot.symbol == "NVDA"
-        assert chain_table.row_count > 10
+        assert calls_table.row_count > 10
+        assert puts_table.row_count == calls_table.row_count
 
         # Press 'c' -> returns cleanly to dual tapes view
         await pilot.press("c")
