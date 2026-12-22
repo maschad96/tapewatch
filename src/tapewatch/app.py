@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
+from dataclasses import dataclass
 from datetime import date
 from typing import Literal
 
@@ -47,7 +49,30 @@ FILTER_ORDER: tuple[SentimentFilter, ...] = (
     SentimentFilter.UNUSUAL,
     SentimentFilter.WHALE,
 )
-TABLE_DISPLAY_LIMIT = 250
+TABLE_INITIAL_ROWS = 300
+TABLE_PAGE_STEP = 500
+TABLE_MAX_EXPANDED_ROWS = 5000
+SLEEP_GAP_SECONDS = 90.0
+
+
+@dataclass
+class _SymbolFlowStats:
+    """O(1) incrementally maintained current-trading-day flow stats per symbol."""
+
+    share_bull_dollars: float = 0.0
+    share_bear_dollars: float = 0.0
+    share_bull_count: int = 0
+    share_bear_count: int = 0
+    option_bull_dollars: float = 0.0
+    option_bear_dollars: float = 0.0
+    option_call_dollars: float = 0.0
+    option_put_dollars: float = 0.0
+    option_bull_count: int = 0
+    option_bear_count: int = 0
+    top_bull_prem: float = 0.0
+    top_bull_contract: str = ""
+    top_bear_prem: float = 0.0
+    top_bear_contract: str = ""
 
 
 class TapeWatchApp(App[None]):
@@ -80,6 +105,8 @@ class TapeWatchApp(App[None]):
         Binding("]", "next_ticker", "Next", show=False),
         Binding("t", "scroll_top", "Top", show=False),
         Binding("home", "scroll_top", "Top", show=False),
+        Binding("e", "scroll_oldest", "Start of Day", show=False),
+        Binding("end", "scroll_oldest", "Start of Day", show=False),
         Binding("question_mark", "show_help", "Legend"),
         Binding("q", "quit", "Quit"),
     ]
@@ -108,15 +135,19 @@ class TapeWatchApp(App[None]):
         self.snapshots: dict[str, TickerSnapshot] = {}
         self._shares_by_sym: dict[str, list[SharePrint]] = {}
         self._options_by_sym: dict[str, list[OptionPrint]] = {}
+        self._flow_stats: dict[str, _SymbolFlowStats] = {}
         self._share_ids: set[str] = set()
         self._option_ids: set[str] = set()
         self._active_day: date = resolve_trading_day()
+        self._last_poll_wall: float = time.time()
         self._paused_shares: list[SharePrint] = []
         self._paused_options: list[OptionPrint] = []
         self._visible_shares: dict[str, SharePrint] = {}
         self._visible_options: dict[str, OptionPrint] = {}
         self._rendered_share_keys: list[str] = []
         self._rendered_option_keys: list[str] = []
+        self._shares_display_limit: int = TABLE_INITIAL_ROWS
+        self._options_display_limit: int = TABLE_INITIAL_ROWS
         self._shares_scroll_held: bool = False
         self._options_scroll_held: bool = False
         self._dirty_ui: bool = False
@@ -170,7 +201,10 @@ class TapeWatchApp(App[None]):
             self._ingest_shares(cached_sh, persist=False)
         if cached_op:
             self._ingest_options(cached_op, persist=False)
+            # Seed already-recorded option volumes so mid-day reloads reconcile only gaps
+            self.provider.seed_captured_option_volumes(self._captured_option_volumes_today())
 
+        self._recompute_flow_metrics()
         self._render_all(reset_scroll=True)
         self.set_interval(1.0, self._tick_clock)
         self.set_interval(0.25, self._flush_dirty_ui)
@@ -216,22 +250,62 @@ class TapeWatchApp(App[None]):
         self._refresh_chips()
 
     async def _bootstrap_and_poll(self) -> None:
-        """Initial full load (quotes + 1m intraday shares + options) followed by live loops."""
-        await self._refresh_cycle(initial=True)
+        """Full-day load + live loops with automatic sleep-wake & day-rollover reconciliation."""
+        self._last_poll_wall = time.time()
+        await self._refresh_cycle(initial=True, include_options=True)
         last_opt_poll = asyncio.get_running_loop().time()
 
         while True:
             await asyncio.sleep(self.settings.quote_interval)
+            now_wall = time.time()
+            wall_gap = now_wall - self._last_poll_wall
+            self._last_poll_wall = now_wall
+
+            today_day = resolve_trading_day()
+            day_rolled = today_day > self._active_day
+            woke_from_sleep = wall_gap > SLEEP_GAP_SECONDS
+
+            if day_rolled:
+                self._roll_trading_day_if_needed()
+                await self._refresh_cycle(initial=True, include_options=True)
+                last_opt_poll = asyncio.get_running_loop().time()
+                continue
+
+            if woke_from_sleep:
+                self.provider.seed_captured_option_volumes(self._captured_option_volumes_today())
+                await self._refresh_cycle(initial=True, include_options=True)
+                last_opt_poll = asyncio.get_running_loop().time()
+                self.notify(
+                    "Reconciled full trading day history after sleep/gap.",
+                    severity="information",
+                )
+                continue
+
             now_mono = asyncio.get_running_loop().time()
             poll_opts = (now_mono - last_opt_poll) >= self.settings.options_interval
             await self._refresh_cycle(initial=False, include_options=poll_opts)
             if poll_opts:
                 last_opt_poll = now_mono
 
+    def _captured_option_volumes_today(self) -> dict[str, int]:
+        """Return max recorded cumulative volume per contract for the active trading day."""
+        captured: dict[str, int] = {}
+        today_day = self._active_day
+        for op_list in self._options_by_sym.values():
+            for pr in op_list:
+                if pr.timestamp.astimezone(ET).date() != today_day:
+                    continue
+                prev = captured.get(pr.contract_symbol, 0)
+                if pr.volume > prev:
+                    captured[pr.contract_symbol] = pr.volume
+        return captured
+
     async def _refresh_cycle(self, *, initial: bool = False, include_options: bool = True) -> None:
         if not self.tickers:
             return
         try:
+            if initial:
+                self.provider.seed_captured_option_volumes(self._captured_option_volumes_today())
             snaps, delta_shares = await self.provider.fetch_quotes(self.tickers, self.snapshots)
             for sym, snap in snaps.items():
                 self.snapshots[sym] = snap
@@ -264,7 +338,7 @@ class TapeWatchApp(App[None]):
                     self._ingest_options(opt_prints, persist=True)
 
             self.last_error = ""
-            self._recompute_flow_metrics()
+            self._sync_stats_to_snapshots()
             self._render_all()
         except asyncio.CancelledError:
             raise
@@ -303,21 +377,88 @@ class TapeWatchApp(App[None]):
             self._render_header()
 
     def _roll_trading_day_if_needed(self) -> None:
-        """Reset in-memory day buckets cleanly when the ET trading date advances."""
+        """Reset in-memory day buckets and provider baselines when the ET trading date advances."""
         today_day = resolve_trading_day()
         if today_day > self._active_day:
             self._active_day = today_day
             self._shares_by_sym.clear()
             self._options_by_sym.clear()
+            self._flow_stats.clear()
             self._share_ids.clear()
             self._option_ids.clear()
             self._paused_shares.clear()
             self._paused_options.clear()
+            self.provider.reset_for_new_day(today_day)
+
+    def _apply_share_to_stats(self, pr: SharePrint) -> None:
+        if pr.timestamp.astimezone(ET).date() != self._active_day:
+            return
+        st = self._flow_stats.setdefault(pr.symbol, _SymbolFlowStats())
+        if pr.sentiment.is_bullish:
+            st.share_bull_dollars += pr.notional
+            st.share_bull_count += 1
+        elif pr.sentiment.is_bearish:
+            st.share_bear_dollars += pr.notional
+            st.share_bear_count += 1
+
+    def _apply_option_to_stats(self, opt: OptionPrint) -> None:
+        if opt.timestamp.astimezone(ET).date() != self._active_day:
+            return
+        st = self._flow_stats.setdefault(opt.symbol, _SymbolFlowStats())
+        if opt.contract_type == "CALL":
+            st.option_call_dollars += opt.premium
+        else:
+            st.option_put_dollars += opt.premium
+        if opt.sentiment.is_bullish:
+            st.option_bull_dollars += opt.premium
+            st.option_bull_count += 1
+            if opt.premium > st.top_bull_prem:
+                st.top_bull_prem = opt.premium
+                st.top_bull_contract = opt.contract_label
+        elif opt.sentiment.is_bearish:
+            st.option_bear_dollars += opt.premium
+            st.option_bear_count += 1
+            if opt.premium > st.top_bear_prem:
+                st.top_bear_prem = opt.premium
+                st.top_bear_contract = opt.contract_label
+
+    def _sync_stats_to_snapshots(self) -> None:
+        """Copy O(1) incrementally maintained per-symbol flow totals onto snapshots."""
+        for sym, snap in self.snapshots.items():
+            st = self._flow_stats.get(sym)
+            if st is None:
+                snap.share_bull_dollars = 0.0
+                snap.share_bear_dollars = 0.0
+                snap.share_bull_count = 0
+                snap.share_bear_count = 0
+                snap.option_bull_dollars = 0.0
+                snap.option_bear_dollars = 0.0
+                snap.option_call_dollars = 0.0
+                snap.option_put_dollars = 0.0
+                snap.option_bull_count = 0
+                snap.option_bear_count = 0
+                snap.top_bull_contract = ""
+                snap.top_bear_contract = ""
+            else:
+                snap.share_bull_dollars = st.share_bull_dollars
+                snap.share_bear_dollars = st.share_bear_dollars
+                snap.share_bull_count = st.share_bull_count
+                snap.share_bear_count = st.share_bear_count
+                snap.option_bull_dollars = st.option_bull_dollars
+                snap.option_bear_dollars = st.option_bear_dollars
+                snap.option_call_dollars = st.option_call_dollars
+                snap.option_put_dollars = st.option_put_dollars
+                snap.option_bull_count = st.option_bull_count
+                snap.option_bear_count = st.option_bear_count
+                snap.top_bull_contract = st.top_bull_contract
+                snap.top_bear_contract = st.top_bear_contract
 
     def _store_shares_per_symbol(self, prints: list[SharePrint]) -> None:
         touched: set[str] = set()
+        evicted_any = False
         for p in prints:
             self._shares_by_sym.setdefault(p.symbol, []).append(p)
+            self._apply_share_to_stats(p)
             touched.add(p.symbol)
         per_sym_cap = self.settings.max_prints
         for sym in touched:
@@ -328,11 +469,16 @@ class TapeWatchApp(App[None]):
                 self._shares_by_sym[sym] = bucket[:per_sym_cap]
                 for old in evicted:
                     self._share_ids.discard(old.id)
+                evicted_any = True
+        if evicted_any:
+            self._recompute_flow_metrics()
 
     def _store_options_per_symbol(self, prints: list[OptionPrint]) -> None:
         touched: set[str] = set()
+        evicted_any = False
         for p in prints:
             self._options_by_sym.setdefault(p.symbol, []).append(p)
+            self._apply_option_to_stats(p)
             touched.add(p.symbol)
         per_sym_cap = self.settings.max_prints
         for sym in touched:
@@ -343,6 +489,9 @@ class TapeWatchApp(App[None]):
                 self._options_by_sym[sym] = bucket[:per_sym_cap]
                 for old in evicted:
                     self._option_ids.discard(old.id)
+                evicted_any = True
+        if evicted_any:
+            self._recompute_flow_metrics()
 
     def _ingest_shares(self, prints: list[SharePrint], *, persist: bool) -> None:
         self._roll_trading_day_if_needed()
@@ -385,62 +534,46 @@ class TapeWatchApp(App[None]):
         self._store_options_per_symbol(fresh)
 
     def _recompute_flow_metrics(self) -> None:
+        """Full rebuild of per-symbol flow stats (called on startup/rollover/remove/eviction)."""
         today_day = resolve_trading_day()
-        for snap in self.snapshots.values():
-            snap.share_bull_dollars = 0.0
-            snap.share_bear_dollars = 0.0
-            snap.share_bull_count = 0
-            snap.share_bear_count = 0
-            snap.option_bull_dollars = 0.0
-            snap.option_bear_dollars = 0.0
-            snap.option_call_dollars = 0.0
-            snap.option_put_dollars = 0.0
-            snap.option_bull_count = 0
-            snap.option_bear_count = 0
-            snap.top_bull_contract = ""
-            snap.top_bear_contract = ""
+        self._active_day = today_day
+        self._flow_stats.clear()
 
         for sym, sh_list in self._shares_by_sym.items():
-            sh_snap = self.snapshots.get(sym)
-            if sh_snap is None:
-                continue
             day_sh = [p for p in sh_list if p.timestamp.astimezone(ET).date() == today_day]
             active_sh = day_sh if day_sh else sh_list
+            st = self._flow_stats.setdefault(sym, _SymbolFlowStats())
             for pr in active_sh:
                 if pr.sentiment.is_bullish:
-                    sh_snap.share_bull_dollars += pr.notional
-                    sh_snap.share_bull_count += 1
+                    st.share_bull_dollars += pr.notional
+                    st.share_bull_count += 1
                 elif pr.sentiment.is_bearish:
-                    sh_snap.share_bear_dollars += pr.notional
-                    sh_snap.share_bear_count += 1
+                    st.share_bear_dollars += pr.notional
+                    st.share_bear_count += 1
 
         for sym, op_list in self._options_by_sym.items():
-            op_snap = self.snapshots.get(sym)
-            if op_snap is None:
-                continue
             day_op = [p for p in op_list if p.timestamp.astimezone(ET).date() == today_day]
             active_op = day_op if day_op else op_list
-            best_bull: tuple[float, str] | None = None
-            best_bear: tuple[float, str] | None = None
+            st = self._flow_stats.setdefault(sym, _SymbolFlowStats())
             for opt in active_op:
                 if opt.contract_type == "CALL":
-                    op_snap.option_call_dollars += opt.premium
+                    st.option_call_dollars += opt.premium
                 else:
-                    op_snap.option_put_dollars += opt.premium
+                    st.option_put_dollars += opt.premium
                 if opt.sentiment.is_bullish:
-                    op_snap.option_bull_dollars += opt.premium
-                    op_snap.option_bull_count += 1
-                    if best_bull is None or opt.premium > best_bull[0]:
-                        best_bull = (opt.premium, opt.contract_label)
+                    st.option_bull_dollars += opt.premium
+                    st.option_bull_count += 1
+                    if opt.premium > st.top_bull_prem:
+                        st.top_bull_prem = opt.premium
+                        st.top_bull_contract = opt.contract_label
                 elif opt.sentiment.is_bearish:
-                    op_snap.option_bear_dollars += opt.premium
-                    op_snap.option_bear_count += 1
-                    if best_bear is None or opt.premium > best_bear[0]:
-                        best_bear = (opt.premium, opt.contract_label)
-            if best_bull is not None:
-                op_snap.top_bull_contract = best_bull[1]
-            if best_bear is not None:
-                op_snap.top_bear_contract = best_bear[1]
+                    st.option_bear_dollars += opt.premium
+                    st.option_bear_count += 1
+                    if opt.premium > st.top_bear_prem:
+                        st.top_bear_prem = opt.premium
+                        st.top_bear_contract = opt.contract_label
+
+        self._sync_stats_to_snapshots()
 
     def _scoped_shares(self) -> list[SharePrint]:
         if self.active_ticker is not None:
@@ -491,26 +624,144 @@ class TapeWatchApp(App[None]):
         self._render_header()
 
     def _flush_dirty_ui(self) -> None:
-        """Coalesce high-frequency WebSocket bursts at 4Hz and resume scroll-held panes at top."""
+        """Coalesce WS bursts at 4Hz, auto-load older day history on scroll, & resume at top."""
         sh_table = self.query_one("#shares-table", DataTable)
         op_table = self.query_one("#options-table", DataTable)
         resumed = False
+
         if self._shares_scroll_held and sh_table.scroll_target_y <= 0.5:
             self._shares_scroll_held = False
+            self._shares_display_limit = TABLE_INITIAL_ROWS
             resumed = True
+        elif (
+            sh_table.row_count > 0
+            and sh_table.scroll_target_y > 0.5
+            and (sh_table.scroll_target_y + max(sh_table.size.height, 20))
+            >= (sh_table.row_count - 30)
+        ):
+            self._append_older_shares()
+
         if self._options_scroll_held and op_table.scroll_target_y <= 0.5:
             self._options_scroll_held = False
+            self._options_display_limit = TABLE_INITIAL_ROWS
             resumed = True
+        elif (
+            op_table.row_count > 0
+            and op_table.scroll_target_y > 0.5
+            and (op_table.scroll_target_y + max(op_table.size.height, 20))
+            >= (op_table.row_count - 30)
+        ):
+            self._append_older_options()
 
         if not self._dirty_ui and not resumed:
             return
         if self._dirty_metrics:
-            self._recompute_flow_metrics()
+            self._sync_stats_to_snapshots()
             self._dirty_metrics = False
         self._dirty_ui = False
         self._render_all(reset_scroll=False)
 
+    def _add_share_row(self, table: DataTable[Text], pr: SharePrint) -> None:
+        self._visible_shares[pr.id] = pr
+        sym_lbl = f"{pr.symbol}*" if pr.symbol != pr.source_symbol else pr.symbol
+        tag_txt = " ".join(pr.tags[:2])
+        table.add_row(
+            Text(format_et_time(pr.timestamp), style="#94a3b8"),
+            Text(sym_lbl, style="bold #f8fafc"),
+            Text(f"{pr.price:.2f}", style="#e2e8f0"),
+            Text(format_count(pr.size), style="#cbd5e1"),
+            Text(
+                format_dollars(pr.notional),
+                style="bold #f59e0b" if pr.is_unusual else "#e2e8f0",
+            ),
+            Text(pr.side.value, style=side_style(pr.side.value)),
+            Text(pr.sentiment.short_label, style=sentiment_style(pr.sentiment)),
+            Text(tag_txt, style="bold #f59e0b" if pr.is_unusual else "#64748b"),
+            key=pr.id,
+        )
+
+    def _add_option_row(self, table: DataTable[Text], pr: OptionPrint) -> None:
+        self._visible_options[pr.id] = pr
+        sym_lbl = f"{pr.symbol}*" if pr.symbol != pr.source_symbol else pr.symbol
+        cp_style = "bold #38bdf8" if pr.contract_type == "CALL" else "bold #e879f9"
+        vol_oi = f"{format_count(pr.volume)}/{format_count(pr.open_interest)}"
+        vol_hot = pr.volume > pr.open_interest and pr.volume >= 500
+        tag_map = {"WHALE": "WHL", "SWEEP": "SWP", "UNUSUAL": "UNUS"}
+        tags_short = tag_map.get(pr.tags[0], pr.tags[0]) if pr.tags else ""
+        table.add_row(
+            Text(format_et_time(pr.timestamp), style="#94a3b8"),
+            Text(sym_lbl, style="bold #f8fafc"),
+            Text(pr.contract_label, style=cp_style),
+            Text(f"{pr.price:.2f}", style="#e2e8f0"),
+            Text(vol_oi, style="bold #f59e0b" if vol_hot else "#cbd5e1"),
+            Text(
+                format_dollars(pr.premium),
+                style="bold #f59e0b" if pr.is_unusual else "#e2e8f0",
+            ),
+            Text(pr.side.value, style=side_style(pr.side.value)),
+            Text(pr.sentiment.short_label, style=sentiment_style(pr.sentiment)),
+            Text(tags_short, style="bold #f59e0b" if pr.is_unusual else "#64748b"),
+            key=pr.id,
+        )
+
+    def _append_older_shares(self, step: int = TABLE_PAGE_STEP) -> int:
+        """Append older share prints of today to the bottom without disturbing scroll_y."""
+        table = self.query_one("#shares-table", DataTable)
+        if not self._rendered_share_keys or table.row_count >= TABLE_MAX_EXPANDED_ROWS:
+            return 0
+        all_rows = self._scoped_shares()
+        rendered_set = set(self._rendered_share_keys)
+        oldest_rendered = self._visible_shares.get(self._rendered_share_keys[-1])
+        older = [
+            p
+            for p in all_rows
+            if p.id not in rendered_set
+            and (oldest_rendered is None or p.timestamp <= oldest_rendered.timestamp)
+        ]
+        if not older:
+            return 0
+        room = max(0, TABLE_MAX_EXPANDED_ROWS - table.row_count)
+        chunk = older[: min(step, room)]
+        if not chunk:
+            return 0
+        with table.prevent(DataTable.RowHighlighted):
+            for pr in chunk:
+                self._add_share_row(table, pr)
+                self._rendered_share_keys.append(pr.id)
+        self._shares_display_limit = len(self._rendered_share_keys)
+        return len(chunk)
+
+    def _append_older_options(self, step: int = TABLE_PAGE_STEP) -> int:
+        """Append older option prints of today to the bottom without disturbing scroll_y."""
+        table = self.query_one("#options-table", DataTable)
+        if not self._rendered_option_keys or table.row_count >= TABLE_MAX_EXPANDED_ROWS:
+            return 0
+        all_rows = self._scoped_options()
+        rendered_set = set(self._rendered_option_keys)
+        oldest_rendered = self._visible_options.get(self._rendered_option_keys[-1])
+        older = [
+            p
+            for p in all_rows
+            if p.id not in rendered_set
+            and (oldest_rendered is None or p.timestamp <= oldest_rendered.timestamp)
+        ]
+        if not older:
+            return 0
+        room = max(0, TABLE_MAX_EXPANDED_ROWS - table.row_count)
+        chunk = older[: min(step, room)]
+        if not chunk:
+            return 0
+        with table.prevent(DataTable.RowHighlighted):
+            for pr in chunk:
+                self._add_option_row(table, pr)
+                self._rendered_option_keys.append(pr.id)
+        self._options_display_limit = len(self._rendered_option_keys)
+        return len(chunk)
+
     def _render_all(self, *, reset_scroll: bool = False) -> None:
+        if reset_scroll:
+            self._shares_display_limit = TABLE_INITIAL_ROWS
+            self._options_display_limit = TABLE_INITIAL_ROWS
         self._render_header()
         self._refresh_chips()
         self._render_shares_table(reset_scroll=reset_scroll)
@@ -564,13 +815,19 @@ class TapeWatchApp(App[None]):
     def _render_shares_table(self, *, reset_scroll: bool = False) -> None:
         table = self.query_one("#shares-table", DataTable)
         all_rows = self._scoped_shares()
-        rows = all_rows[:TABLE_DISPLAY_LIMIT]
+        rows = all_rows[: self._shares_display_limit]
         new_keys = [p.id for p in rows]
 
         # Account for ALL trades of the day in the active scope, not just the displayed table slice
         bull_d = sum(p.notional for p in all_rows if p.sentiment.is_bullish)
         bear_d = sum(p.notional for p in all_rows if p.sentiment.is_bearish)
         scope = self.active_ticker or "ALL"
+        span_txt = (
+            f"{format_et_time(all_rows[-1].timestamp)[:5]}-"
+            f"{format_et_time(all_rows[0].timestamp)[:5]}"
+            if len(all_rows) >= 2
+            else ""
+        )
 
         # If user has scrolled down inside Shares Tape, freeze its rows so scrolling never jumps
         is_scrolled_down = not reset_scroll and table.scroll_target_y > 0.5
@@ -598,7 +855,12 @@ class TapeWatchApp(App[None]):
         hdr.append(f"Bull {format_dollars(bull_d)} ", style="#22c55e")
         hdr.append("vs ", style="#64748b")
         hdr.append(f"Bear {format_dollars(bear_d)} ", style="#ef4444")
-        hdr.append(f"({format_trade_count(len(all_rows))} prints)", style="#64748b")
+        count_lbl = (
+            f"({format_trade_count(len(all_rows))} · {span_txt})"
+            if span_txt
+            else f"({format_trade_count(len(all_rows))} prints)"
+        )
+        hdr.append(count_lbl, style="#64748b")
         self.query_one("#shares-header", Static).update(hdr)
 
         # Skip rebuilding table completely when visible rows did not change
@@ -617,23 +879,7 @@ class TapeWatchApp(App[None]):
             table.clear(columns=False)
             self._visible_shares.clear()
             for pr in rows:
-                self._visible_shares[pr.id] = pr
-                sym_lbl = f"{pr.symbol}*" if pr.symbol != pr.source_symbol else pr.symbol
-                tag_txt = " ".join(pr.tags[:2])
-                table.add_row(
-                    Text(format_et_time(pr.timestamp), style="#94a3b8"),
-                    Text(sym_lbl, style="bold #f8fafc"),
-                    Text(f"{pr.price:.2f}", style="#e2e8f0"),
-                    Text(format_count(pr.size), style="#cbd5e1"),
-                    Text(
-                        format_dollars(pr.notional),
-                        style="bold #f59e0b" if pr.is_unusual else "#e2e8f0",
-                    ),
-                    Text(pr.side.value, style=side_style(pr.side.value)),
-                    Text(pr.sentiment.short_label, style=sentiment_style(pr.sentiment)),
-                    Text(tag_txt, style="bold #f59e0b" if pr.is_unusual else "#64748b"),
-                    key=pr.id,
-                )
+                self._add_share_row(table, pr)
             self._rendered_share_keys = new_keys
             if reset_scroll:
                 if new_keys:
@@ -705,13 +951,19 @@ class TapeWatchApp(App[None]):
     def _render_options_table(self, *, reset_scroll: bool = False) -> None:
         table = self.query_one("#options-table", DataTable)
         all_rows = self._scoped_options()
-        rows = all_rows[:TABLE_DISPLAY_LIMIT]
+        rows = all_rows[: self._options_display_limit]
         new_keys = [p.id for p in rows]
 
         # Account for ALL option prints of the day in scope, not just the visible slice
         bull_d = sum(p.premium for p in all_rows if p.sentiment.is_bullish)
         bear_d = sum(p.premium for p in all_rows if p.sentiment.is_bearish)
         scope = self.active_ticker or "ALL"
+        span_txt = (
+            f"{format_et_time(all_rows[-1].timestamp)[:5]}-"
+            f"{format_et_time(all_rows[0].timestamp)[:5]}"
+            if len(all_rows) >= 2
+            else ""
+        )
 
         # Always keep the Current Trading Day Puts vs Calls bar live even while scrolling!
         day_summary = self._compute_daily_options_summary(self.active_ticker)
@@ -743,7 +995,12 @@ class TapeWatchApp(App[None]):
         hdr.append(f"Bull {format_dollars(bull_d)} ", style="#22c55e")
         hdr.append("vs ", style="#64748b")
         hdr.append(f"Bear {format_dollars(bear_d)} ", style="#ef4444")
-        hdr.append(f"({format_trade_count(len(all_rows))} prints)", style="#64748b")
+        count_lbl = (
+            f"({format_trade_count(len(all_rows))} · {span_txt})"
+            if span_txt
+            else f"({format_trade_count(len(all_rows))} prints)"
+        )
+        hdr.append(count_lbl, style="#64748b")
         self.query_one("#options-header", Static).update(hdr)
 
         # Skip rebuilding table completely when visible rows did not change
@@ -762,28 +1019,7 @@ class TapeWatchApp(App[None]):
             table.clear(columns=False)
             self._visible_options.clear()
             for pr in rows:
-                self._visible_options[pr.id] = pr
-                sym_lbl = f"{pr.symbol}*" if pr.symbol != pr.source_symbol else pr.symbol
-                cp_style = "bold #38bdf8" if pr.contract_type == "CALL" else "bold #e879f9"
-                vol_oi = f"{format_count(pr.volume)}/{format_count(pr.open_interest)}"
-                vol_hot = pr.volume > pr.open_interest and pr.volume >= 500
-                tag_map = {"WHALE": "WHL", "SWEEP": "SWP", "UNUSUAL": "UNUS"}
-                tags_short = tag_map.get(pr.tags[0], pr.tags[0]) if pr.tags else ""
-                table.add_row(
-                    Text(format_et_time(pr.timestamp), style="#94a3b8"),
-                    Text(sym_lbl, style="bold #f8fafc"),
-                    Text(pr.contract_label, style=cp_style),
-                    Text(f"{pr.price:.2f}", style="#e2e8f0"),
-                    Text(vol_oi, style="bold #f59e0b" if vol_hot else "#cbd5e1"),
-                    Text(
-                        format_dollars(pr.premium),
-                        style="bold #f59e0b" if pr.is_unusual else "#e2e8f0",
-                    ),
-                    Text(pr.side.value, style=side_style(pr.side.value)),
-                    Text(pr.sentiment.short_label, style=sentiment_style(pr.sentiment)),
-                    Text(tags_short, style="bold #f59e0b" if pr.is_unusual else "#64748b"),
-                    key=pr.id,
-                )
+                self._add_option_row(table, pr)
             self._rendered_option_keys = new_keys
             if reset_scroll:
                 if new_keys:
@@ -935,8 +1171,8 @@ class TapeWatchApp(App[None]):
 
     def action_force_refresh(self) -> None:
         if self._enable_bg:
-            asyncio.create_task(self._refresh_cycle(initial=False, include_options=True))
-            self.notify("Refreshing quotes & options flow...", severity="information")
+            asyncio.create_task(self._refresh_cycle(initial=True, include_options=True))
+            self.notify("Reconciling full day shares & options history...", severity="information")
 
     def action_zoom_shares(self) -> None:
         self.zoom_mode = "split" if self.zoom_mode == "shares" else "shares"
@@ -981,7 +1217,23 @@ class TapeWatchApp(App[None]):
         """Jump both tapes back to row 0 and immediately resume live streaming."""
         self._shares_scroll_held = False
         self._options_scroll_held = False
+        self._shares_display_limit = TABLE_INITIAL_ROWS
+        self._options_display_limit = TABLE_INITIAL_ROWS
         self._render_all(reset_scroll=True)
+
+    def action_scroll_oldest(self) -> None:
+        """Load full trading day history into the active tape(s) and scroll to start of day."""
+        self._append_older_shares(step=TABLE_MAX_EXPANDED_ROWS)
+        self._append_older_options(step=TABLE_MAX_EXPANDED_ROWS)
+        sh_table = self.query_one("#shares-table", DataTable)
+        op_table = self.query_one("#options-table", DataTable)
+        if sh_table.row_count > 0:
+            self._shares_scroll_held = True
+            sh_table.call_after_refresh(sh_table.scroll_end, animate=False, immediate=True)
+        if op_table.row_count > 0:
+            self._options_scroll_held = True
+            op_table.call_after_refresh(op_table.scroll_end, animate=False, immediate=True)
+        self._render_all(reset_scroll=False)
 
     def action_show_help(self) -> None:
         self.push_screen(HelpModal())

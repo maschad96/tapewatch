@@ -56,6 +56,14 @@ class PolygonProvider(DataProvider):
         await self._client.aclose()
         await self._fallback.close()
 
+    def reset_for_new_day(self, trading_day: date) -> None:
+        self._seen_trade_ids.clear()
+        self._day_ledger = DailyOptionsLedger()
+        self._fallback.reset_for_new_day(trading_day)
+
+    def seed_captured_option_volumes(self, captured: dict[str, int]) -> None:
+        self._fallback.seed_captured_option_volumes(captured)
+
     async def health_check(self, symbols: list[str]) -> ProviderHealth:
         t0 = time.monotonic()
         try:

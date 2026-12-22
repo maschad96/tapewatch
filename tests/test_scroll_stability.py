@@ -246,10 +246,10 @@ async def test_unselected_ticker_is_never_evicted_by_high_volume_tickers(tmp_pat
         app._render_all(reset_scroll=True)
         await pilot.pause(0.1)
 
-        # ALL 600 SPY prints must be accounted for in header & snapshot (not truncated at 250!)
+        # ALL 600 SPY prints must be accounted for in header & snapshot (not truncated at 300!)
         assert app.snapshots["SPY"].share_bull_count == 600
         assert app.snapshots["SPY"].option_bull_count == 600
-        assert "(600 prints)" in str(app.query_one("#shares-header", Static).render())
+        assert "(600 · " in str(app.query_one("#shares-header", Static).render())
 
         # Now switch focus to XTND (hotkey 2) -> ALL 15 morning share & 8 option prints intact!
         await pilot.press("2")
@@ -359,3 +359,76 @@ async def test_whale_filter_isolates_only_whale_prints(tmp_path: Path) -> None:
         assert app.query_one("#options-table", DataTable).row_count == 1
         assert list(app._visible_shares.keys()) == ["sh-whale"]
         assert list(app._visible_options.keys()) == ["op-whale"]
+
+
+def test_yahoo_provider_day_rollover_clears_baselines_and_seeds_captured() -> None:
+    provider = YahooProvider()
+    provider._prev_share_vol["SPY"] = 90_000_000
+    provider._prev_opt_vol["SPY261222C00730000"] = 50_000
+    provider._seeded_opt_symbols.add("SPY")
+
+    from datetime import date
+
+    provider.reset_for_new_day(date(2026, 12, 23))
+    assert provider._prev_share_vol == {}
+    assert provider._prev_opt_vol == {}
+    assert provider._seeded_opt_symbols == set()
+
+    # Seeding captured option volumes sets baseline for gapless sleep/reload reconciliation
+    provider.seed_captured_option_volumes({"SPY261223C00730000": 1200})
+    assert provider._prev_opt_vol["SPY261223C00730000"] == 1200
+    # Lower volume never overwrites higher captured baseline
+    provider.seed_captured_option_volumes({"SPY261223C00730000": 400})
+    assert provider._prev_opt_vol["SPY261223C00730000"] == 1200
+
+
+@pytest.mark.asyncio
+async def test_infinite_scroll_back_and_start_of_day_jump(tmp_path: Path) -> None:
+    settings = Settings(
+        TAPEWATCH_WATCHLIST_PATH=tmp_path / "watchlist.json",
+        TAPEWATCH_DB_PATH=tmp_path / "tape.db",
+    )
+    app = TapeWatchApp(
+        settings=settings,
+        provider=YahooProvider(),
+        tickers_override=["SPY"],
+        enable_background_tasks=False,
+    )
+    async with app.run_test(size=(168, 44)) as pilot:
+        app.snapshots["SPY"] = TickerSnapshot(
+            symbol="SPY", spot_symbol="SPY", tape_symbol="SPY", price=700.0
+        )
+        # Ingest 650 share prints spanning the whole day (more than TABLE_INITIAL_ROWS = 300)
+        app._ingest_shares(_make_shares("day-sh", 650, start_sec=0), persist=False)
+        app._ingest_options(_make_options("day-op", 650, start_sec=0), persist=False)
+        app._recompute_flow_metrics()
+        app._render_all(reset_scroll=True)
+        await pilot.pause(0.05)
+
+        sh_table = app.query_one("#shares-table", DataTable)
+        op_table = app.query_one("#options-table", DataTable)
+        assert sh_table.row_count == 300
+        assert op_table.row_count == 300
+
+        # Scrolling near the bottom of Shares auto-appends older prints without resetting scroll_y
+        sh_table.scroll_to(y=260, animate=False, force=True, immediate=True)
+        before_y = sh_table.scroll_y
+        assert before_y >= 250
+        app._flush_dirty_ui()
+        await pilot.pause(0.05)
+        assert sh_table.row_count == 650
+        assert sh_table.scroll_y == before_y
+
+        # Pressing 'e' expands Options all the way to start of day and jumps to bottom
+        await pilot.press("e")
+        await pilot.pause(0.05)
+        assert op_table.row_count == 650
+        assert op_table.scroll_y > 300
+
+        # Pressing 't' snaps both panes cleanly back to live top (row 0, 300-row live window)
+        await pilot.press("t")
+        await pilot.pause(0.05)
+        assert sh_table.scroll_y == 0
+        assert op_table.scroll_y == 0
+        assert sh_table.row_count == 300
+        assert op_table.row_count == 300

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable
+from datetime import date
 
 from tapewatch.models import OptionPrint, ProviderHealth, SharePrint, TickerSnapshot
 
@@ -16,6 +17,12 @@ class DataProvider(ABC):
     @abstractmethod
     async def close(self) -> None:
         """Gracefully close HTTP clients and streaming sockets."""
+
+    def reset_for_new_day(self, trading_day: date) -> None:  # noqa: B027
+        """Clear prior-day volume baselines and backfill flags when ET trading date rolls over."""
+
+    def seed_captured_option_volumes(self, captured: dict[str, int]) -> None:  # noqa: B027
+        """Seed already-recorded today option volumes per contract for gapless reconciliation."""
 
     @abstractmethod
     async def health_check(self, symbols: list[str]) -> ProviderHealth:

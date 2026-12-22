@@ -561,8 +561,9 @@ class HelpModal(ModalScreen[None]):
             "  f      Cycle filter         w      Toggle WHALE-only filter\n"
             "  0      Show ALL tickers     1-9    Focus ticker #1-9\n"
             "  [ / ]  Prev / Next ticker   s / o  Zoom Shares / Options\n"
-            "  p      Pause / Resume tape  t/Home Snap to top & resume\n"
-            "  r      Force refresh now    q      Quit cleanly\n",
+            "  p      Pause / Resume tape  t/Home Jump to live top\n"
+            "  e/End  Jump to start of day r      Reconcile full day now\n"
+            "  q      Quit cleanly         (Scrolling down auto-loads older rows)\n",
             style="#e2e8f0",
         )
 
