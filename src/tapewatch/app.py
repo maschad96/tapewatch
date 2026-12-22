@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import heapq
 import time
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import Literal
 
 from rich.text import Text
@@ -812,20 +813,96 @@ class TapeWatchApp(App[None]):
             else:
                 chip.refresh_snapshot(self.snapshots.get(chip.symbol))
 
-    def _render_shares_table(self, *, reset_scroll: bool = False) -> None:
-        table = self.query_one("#shares-table", DataTable)
-        all_rows = self._scoped_shares()
-        rows = all_rows[: self._shares_display_limit]
-        new_keys = [p.id for p in rows]
+    def _scoped_shares_view(
+        self, limit: int
+    ) -> tuple[list[SharePrint], int, float, float, datetime | None, datetime | None]:
+        """Return (top_rows, total_count, bull_d, bear_d, earliest_ts, latest_ts) fast."""
+        syms = [self.active_ticker] if self.active_ticker is not None else list(self.tickers)
 
-        # Account for ALL trades of the day in the active scope, not just the displayed table slice
+        if self.sentiment_filter == SentimentFilter.ALL:
+            total_count = 0
+            earliest: datetime | None = None
+            latest: datetime | None = None
+            candidates: list[SharePrint] = []
+            for sym in syms:
+                bucket = self._shares_by_sym.get(sym)
+                if not bucket:
+                    continue
+                total_count += len(bucket)
+                if latest is None or bucket[0].timestamp > latest:
+                    latest = bucket[0].timestamp
+                if earliest is None or bucket[-1].timestamp < earliest:
+                    earliest = bucket[-1].timestamp
+                candidates.extend(bucket[:limit])
+            if len(syms) == 1:
+                top_rows = candidates[:limit]
+            else:
+                top_rows = heapq.nlargest(limit, candidates, key=lambda p: p.timestamp)
+            bull_d = sum(
+                self._flow_stats[s].share_bull_dollars for s in syms if s in self._flow_stats
+            )
+            bear_d = sum(
+                self._flow_stats[s].share_bear_dollars for s in syms if s in self._flow_stats
+            )
+            return top_rows, total_count, bull_d, bear_d, earliest, latest
+
+        all_rows = self._scoped_shares()
         bull_d = sum(p.notional for p in all_rows if p.sentiment.is_bullish)
         bear_d = sum(p.notional for p in all_rows if p.sentiment.is_bearish)
+        earliest = all_rows[-1].timestamp if all_rows else None
+        latest = all_rows[0].timestamp if all_rows else None
+        return all_rows[:limit], len(all_rows), bull_d, bear_d, earliest, latest
+
+    def _scoped_options_view(
+        self, limit: int
+    ) -> tuple[list[OptionPrint], int, float, float, datetime | None, datetime | None]:
+        """Return (top_rows, total_count, bull_d, bear_d, earliest_ts, latest_ts) fast."""
+        syms = [self.active_ticker] if self.active_ticker is not None else list(self.tickers)
+
+        if self.sentiment_filter == SentimentFilter.ALL:
+            total_count = 0
+            earliest: datetime | None = None
+            latest: datetime | None = None
+            candidates: list[OptionPrint] = []
+            for sym in syms:
+                bucket = self._options_by_sym.get(sym)
+                if not bucket:
+                    continue
+                total_count += len(bucket)
+                if latest is None or bucket[0].timestamp > latest:
+                    latest = bucket[0].timestamp
+                if earliest is None or bucket[-1].timestamp < earliest:
+                    earliest = bucket[-1].timestamp
+                candidates.extend(bucket[:limit])
+            if len(syms) == 1:
+                top_rows = candidates[:limit]
+            else:
+                top_rows = heapq.nlargest(limit, candidates, key=lambda p: (p.timestamp, p.premium))
+            bull_d = sum(
+                self._flow_stats[s].option_bull_dollars for s in syms if s in self._flow_stats
+            )
+            bear_d = sum(
+                self._flow_stats[s].option_bear_dollars for s in syms if s in self._flow_stats
+            )
+            return top_rows, total_count, bull_d, bear_d, earliest, latest
+
+        all_rows = self._scoped_options()
+        bull_d = sum(p.premium for p in all_rows if p.sentiment.is_bullish)
+        bear_d = sum(p.premium for p in all_rows if p.sentiment.is_bearish)
+        earliest = all_rows[-1].timestamp if all_rows else None
+        latest = all_rows[0].timestamp if all_rows else None
+        return all_rows[:limit], len(all_rows), bull_d, bear_d, earliest, latest
+
+    def _render_shares_table(self, *, reset_scroll: bool = False) -> None:
+        table = self.query_one("#shares-table", DataTable)
+        rows, total_count, bull_d, bear_d, earliest, latest = self._scoped_shares_view(
+            self._shares_display_limit
+        )
+        new_keys = [p.id for p in rows]
         scope = self.active_ticker or "ALL"
         span_txt = (
-            f"{format_et_time(all_rows[-1].timestamp)[:5]}-"
-            f"{format_et_time(all_rows[0].timestamp)[:5]}"
-            if len(all_rows) >= 2
+            f"{format_et_time(earliest)[:5]}-{format_et_time(latest)[:5]}"
+            if earliest is not None and latest is not None and total_count >= 2
             else ""
         )
 
@@ -856,9 +933,9 @@ class TapeWatchApp(App[None]):
         hdr.append("vs ", style="#64748b")
         hdr.append(f"Bear {format_dollars(bear_d)} ", style="#ef4444")
         count_lbl = (
-            f"({format_trade_count(len(all_rows))} · {span_txt})"
+            f"({format_trade_count(total_count)} · {span_txt})"
             if span_txt
-            else f"({format_trade_count(len(all_rows))} prints)"
+            else f"({format_trade_count(total_count)} prints)"
         )
         hdr.append(count_lbl, style="#64748b")
         self.query_one("#shares-header", Static).update(hdr)
@@ -950,18 +1027,14 @@ class TapeWatchApp(App[None]):
 
     def _render_options_table(self, *, reset_scroll: bool = False) -> None:
         table = self.query_one("#options-table", DataTable)
-        all_rows = self._scoped_options()
-        rows = all_rows[: self._options_display_limit]
+        rows, total_count, bull_d, bear_d, earliest, latest = self._scoped_options_view(
+            self._options_display_limit
+        )
         new_keys = [p.id for p in rows]
-
-        # Account for ALL option prints of the day in scope, not just the visible slice
-        bull_d = sum(p.premium for p in all_rows if p.sentiment.is_bullish)
-        bear_d = sum(p.premium for p in all_rows if p.sentiment.is_bearish)
         scope = self.active_ticker or "ALL"
         span_txt = (
-            f"{format_et_time(all_rows[-1].timestamp)[:5]}-"
-            f"{format_et_time(all_rows[0].timestamp)[:5]}"
-            if len(all_rows) >= 2
+            f"{format_et_time(earliest)[:5]}-{format_et_time(latest)[:5]}"
+            if earliest is not None and latest is not None and total_count >= 2
             else ""
         )
 
@@ -996,9 +1069,9 @@ class TapeWatchApp(App[None]):
         hdr.append("vs ", style="#64748b")
         hdr.append(f"Bear {format_dollars(bear_d)} ", style="#ef4444")
         count_lbl = (
-            f"({format_trade_count(len(all_rows))} · {span_txt})"
+            f"({format_trade_count(total_count)} · {span_txt})"
             if span_txt
-            else f"({format_trade_count(len(all_rows))} prints)"
+            else f"({format_trade_count(total_count)} prints)"
         )
         hdr.append(count_lbl, style="#64748b")
         self.query_one("#options-header", Static).update(hdr)
