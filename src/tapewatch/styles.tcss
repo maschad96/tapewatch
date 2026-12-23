@@ -1,25 +1,40 @@
 Screen {
-    background: #090d14;
-    color: #e2e8f0;
+    background: $tw-surface;
+    color: $tw-text;
     layout: vertical;
 }
 
 #header-bar {
-    height: 2;
-    background: #0f1623;
-    border-bottom: solid #1e293b;
+    height: 1;
+    background: $tw-panel;
     padding: 0 1;
-    content-align: left middle;
+    text-wrap: nowrap;
+}
+
+#workspace {
+    height: 1fr;
+    width: 100%;
 }
 
 #watchlist-strip {
-    height: 7;
-    background: #0c111c;
-    border-bottom: solid #1e293b;
+    dock: top;
+    width: 100%;
+    height: 6;
+    background: $tw-surface;
     padding: 0 1;
-    overflow-x: auto;
-    overflow-y: hidden;
-    scrollbar-size-horizontal: 1;
+    scrollbar-size: 1 1;
+    scrollbar-color: $tw-rule;
+    scrollbar-background: $tw-surface;
+}
+
+#watchlist-strip.sidebar {
+    dock: left;
+    layout: vertical;
+    height: 100%;
+    width: 24;
+    padding: 0 0 0 1;
+    overflow: hidden auto;
+    border-right: solid $tw-rule;
 }
 
 TickerChip {
@@ -27,216 +42,209 @@ TickerChip {
     height: 5;
     margin: 0 1 0 0;
     padding: 0 1;
-    background: #111827;
-    border: round #1f2937;
-    content-align: left top;
+    background: $tw-stripe;
+    border: round $tw-rule;
+    border-title-color: $tw-text;
+    border-title-style: bold;
+    text-wrap: nowrap;
+    pointer: pointer;
 }
 
-TickerChip:hover {
-    border: round #38bdf8;
-    background: #151f32;
+#watchlist-strip.compact {
+    padding: 0 0 0 1;
 }
 
-TickerChip.active {
-    border: round #38bdf8;
-    background: #142238;
-}
-
-TickerChip.bull {
-    border: round #15803d;
-}
-
-TickerChip.bull.active {
-    border: round #22c55e;
-    background: #0f251b;
-}
-
-TickerChip.bear {
-    border: round #b91c1c;
-}
-
-TickerChip.bear.active {
-    border: round #ef4444;
-    background: #281318;
-}
-
-#add-chip-btn {
-    width: 11;
-    min-width: 11;
-    height: 5;
-    margin: 0 1 0 0;
-    background: #131c2e;
-    border: round #334155;
-    color: #38bdf8;
-    content-align: center middle;
-}
-
-#add-chip-btn:hover {
-    background: #1b2a44;
-    border: round #38bdf8;
-}
-
-#tapes-container {
-    height: 1fr;
-    width: 100%;
-    padding: 0;
-}
-
-#tapes-container.hidden {
-    display: none;
-}
-
-#chain-pane {
-    width: 100%;
-    height: 1fr;
-    background: #0b1019;
-    border: solid #38bdf8;
+.compact TickerChip {
+    width: 18;
     margin: 0;
 }
 
-#chain-pane.hidden {
+#watchlist-strip.compact #add-chip-btn {
+    width: 5;
+    min-width: 5;
+    padding: 0;
+}
+
+TickerChip:hover, #add-chip-btn:hover {
+    border: round $tw-muted;
+    background: $tw-panel;
+}
+
+TickerChip.active {
+    border: round $tw-accent;
+    border-title-color: $tw-accent;
+    background: $tw-panel;
+}
+
+#add-chip-btn {
+    width: 9;
+    min-width: 9;
+    height: 5;
+    background: $tw-stripe;
+    border: round $tw-rule;
+    color: $tw-accent;
+    content-align: center middle;
+}
+
+.sidebar #add-chip-btn {
+    width: 21;
+    height: 3;
+}
+
+#tapes-container, #chain-pane, #chain-split-container {
+    width: 1fr;
+    height: 1fr;
+}
+
+#tapes-container.hidden, #chain-pane.hidden, .tape-pane.hidden, .chain-leg.hidden {
     display: none;
 }
 
-#chain-stats-bar {
+#chain-stats-bar, .pane-subbar {
     height: 1;
-    background: #0d1524;
+    background: $tw-stripe;
     padding: 0 1;
-    color: #cbd5e1;
+    color: $tw-text;
+    text-wrap: nowrap;
 }
 
 #chain-expiry-bar {
     height: 2;
-    background: #0b1120;
+    background: $tw-surface;
     padding: 0 1;
-    overflow-x: auto;
-    overflow-y: hidden;
     scrollbar-size-horizontal: 1;
+    scrollbar-color: $tw-rule;
+    scrollbar-background: $tw-surface;
+}
+
+ExpiryActionPill, ExpiryPill {
+    width: auto;
+    height: 1;
+    padding: 0 1;
+    margin: 0 1 0 0;
+    background: $tw-stripe;
+    color: $tw-muted;
+    pointer: pointer;
 }
 
 ExpiryActionPill {
-    width: auto;
-    height: 1;
-    padding: 0 1;
-    margin: 0 1 0 0;
-    background: #132036;
-    color: #38bdf8;
+    color: $tw-accent;
     text-style: bold;
 }
 
-ExpiryActionPill:hover {
-    background: #1d3557;
-    color: #f8fafc;
-}
-
-ExpiryPill {
-    width: auto;
-    height: 1;
-    padding: 0 1;
-    margin: 0 1 0 0;
-    background: #111827;
-    color: #94a3b8;
-}
-
-ExpiryPill:hover {
-    background: #1e293b;
-    color: #f8fafc;
-}
-
 ExpiryPill.expanded {
-    background: #271845;
-    color: #f8fafc;
+    background: $tw-panel;
 }
 
-ExpiryPill.expanded.active {
-    background: #3b1f69;
-    color: #ffffff;
+ExpiryPill.expanded.active, ExpiryActionPill:hover, ExpiryPill:hover {
+    background: $tw-selection;
+    color: $tw-ink;
 }
 
-ExpiryPill.loading {
-    background: #2b2111;
-    color: #f59e0b;
-}
-
-#chain-split-container {
-    height: 1fr;
-    width: 100%;
-    padding: 0;
-}
-
-.tape-pane {
+.tape-pane, .chain-leg {
     width: 1fr;
     height: 100%;
-    background: #0b1019;
-    border: solid #1e293b;
-    margin: 0;
+    background: $tw-surface;
 }
 
-.tape-pane:focus-within {
-    border: solid #38bdf8;
+#shares-pane {
+    width: 45fr;
+    border-right: solid $tw-rule;
 }
 
-.tape-pane.hidden {
-    display: none;
+#options-pane {
+    width: 55fr;
 }
 
 .pane-header {
-    height: 2;
-    background: #111927;
-    border-bottom: solid #1e293b;
+    height: 1;
+    background: $tw-panel;
     padding: 0 1;
-    color: #cbd5e1;
+    color: $tw-text;
+    text-wrap: nowrap;
 }
 
-.pane-subbar {
-    height: 2;
-    background: #0d1524;
-    border-bottom: solid #1e293b;
-    padding: 0 1;
-    color: #cbd5e1;
+#chain-strike-pane {
+    width: 10;
+    background: $tw-panel;
+}
+
+#chain-strike-header {
+    text-align: center;
+    color: $tw-accent;
+    text-style: bold;
+    padding: 0;
 }
 
 DataTable {
     height: 1fr;
-    background: #0b1019;
-    color: #e2e8f0;
+    background: $tw-surface;
+    color: $tw-text;
     scrollbar-size: 1 1;
+    scrollbar-color: $tw-rule;
+    scrollbar-background: $tw-surface;
+}
+
+DataTable:focus, DataTable:focus > .datatable--header {
+    background-tint: transparent;
 }
 
 DataTable > .datatable--header {
-    background: #0f172a;
-    color: #94a3b8;
+    background: $tw-rule 52%;
+    color: $tw-muted;
     text-style: bold;
 }
 
-DataTable > .datatable--cursor {
-    background: #1e3a5f;
-    color: #f8fafc;
-}
-
 DataTable > .datatable--even-row {
-    background: #0d131f;
+    background: $tw-surface;
 }
 
 DataTable > .datatable--odd-row {
-    background: #090e17;
+    background: $tw-stripe;
+}
+
+DataTable > .datatable--hover, DataTable > .datatable--header-hover,
+TapeDataTable > .datatable--cursor, TapeDataTable:focus > .datatable--cursor {
+    background: transparent;
+    text-style: none;
+}
+
+ChainDataTable {
+    scrollbar-size: 0 0;
+}
+
+#chain-puts-table {
+    scrollbar-size-vertical: 1;
+    scrollbar-gutter: stable;
+}
+
+ChainDataTable > .datatable--cursor, ChainDataTable:focus > .datatable--cursor {
+    background: $tw-selection;
+    text-style: bold;
+}
+
+#chain-strike-table > .datatable--odd-row, #chain-strike-table > .datatable--even-row {
+    background: $tw-panel;
 }
 
 #inspector {
     height: 3;
-    background: #0f1623;
-    border-top: solid #1e293b;
+    background: $tw-panel;
+    border-top: solid $tw-rule;
     padding: 0 1;
-    color: #cbd5e1;
+    color: $tw-text;
+    text-wrap: nowrap;
 }
 
-Footer {
-    background: #0c1220;
-    color: #94a3b8;
+#shortcuts {
+    height: 1;
+    background: $tw-stripe;
+    color: $tw-muted;
+    text-wrap: nowrap;
 }
 
 /* Modals */
-AddTickerModal, RemoveTickerModal, HelpModal {
+AddTickerModal, RemoveTickerModal, HelpModal, ThemeModal {
     align: center middle;
     background: rgba(5, 8, 15, 0.78);
 }
@@ -245,9 +253,25 @@ AddTickerModal, RemoveTickerModal, HelpModal {
     width: 64;
     height: auto;
     max-height: 85%;
-    background: #0f172a;
-    border: round #38bdf8;
+    background: $tw-panel;
+    border: round $tw-accent;
     padding: 1 2;
+}
+
+#modal-box.themes {
+    width: 46;
+}
+
+#themes-list {
+    height: 6;
+    border: round $tw-rule;
+    margin-bottom: 1;
+}
+
+#themes-list:focus > .option-list--option-highlighted {
+    background: $tw-selection;
+    color: $tw-accent;
+    text-style: bold;
 }
 
 #modal-box.wide {
@@ -256,12 +280,12 @@ AddTickerModal, RemoveTickerModal, HelpModal {
 
 #modal-title {
     text-style: bold;
-    color: #38bdf8;
+    color: $tw-accent;
     margin-bottom: 1;
 }
 
 #modal-hint {
-    color: #94a3b8;
+    color: $tw-muted;
     margin-bottom: 1;
 }
 
@@ -269,7 +293,7 @@ AddTickerModal, RemoveTickerModal, HelpModal {
     height: auto;
     min-height: 1;
     margin-top: 1;
-    color: #f59e0b;
+    color: $tw-accent;
 }
 
 #modal-buttons {
@@ -284,8 +308,8 @@ AddTickerModal, RemoveTickerModal, HelpModal {
 
 #remove-list {
     height: 14;
-    background: #0b1019;
-    border: solid #1e293b;
+    background: $tw-surface;
+    border: solid $tw-rule;
     margin: 1 0;
 }
 
@@ -293,5 +317,88 @@ AddTickerModal, RemoveTickerModal, HelpModal {
     height: auto;
     max-height: 26;
     overflow-y: auto;
-    color: #cbd5e1;
+    color: $tw-text;
+}
+
+/* Scanner workspaces */
+ScannerScreen {
+    background: $tw-surface;
+    layout: vertical;
+}
+
+.scan-banner, .scan-summary, .scan-note, .scan-footer {
+    height: auto;
+    min-height: 1;
+    padding: 0 1;
+    color: $tw-muted;
+    background: $tw-stripe;
+}
+
+.scan-banner {
+    color: $tw-accent;
+    background: $tw-panel;
+    border-bottom: solid $tw-rule;
+}
+
+.scan-summary {
+    color: $tw-text;
+    padding: 0 1 1 1;
+    background: $tw-surface;
+}
+
+.scan-note {
+    border-top: solid $tw-rule;
+}
+
+.scan-footer {
+    background: $tw-panel;
+}
+
+ScannerScreen DataTable > .datatable--fixed {
+    background: $tw-panel;
+}
+
+ScannerScreen DataTable > .datatable--cursor, ScannerScreen DataTable:focus > .datatable--cursor,
+ScannerScreen DataTable > .datatable--fixed-cursor, ScannerScreen DataTable:focus > .datatable--fixed-cursor {
+    background: $tw-selection;
+    text-style: bold;
+}
+
+FiltersModal {
+    align: center middle;
+    background: rgba(5, 8, 15, 0.78);
+}
+
+#filters-box {
+    width: 70;
+    max-width: 100%;
+    height: auto;
+    max-height: 100%;
+    background: $tw-panel;
+    border: round $tw-accent;
+    padding: 1 2;
+}
+
+.filter-row {
+    height: 3;
+}
+
+.filter-row > Static {
+    width: 19;
+    height: 3;
+    content-align: left middle;
+}
+
+.filter-row > Input, .filter-row > Select {
+    width: 1fr;
+}
+
+#filter-status {
+    min-height: 1;
+    color: $tw-muted;
+}
+
+#filters-box Button {
+    min-width: 9;
+    width: 1fr;
 }

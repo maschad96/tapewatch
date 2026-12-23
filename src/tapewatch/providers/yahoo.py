@@ -28,6 +28,7 @@ from tapewatch.classifier import (
 from tapewatch.config import SymbolSpec, resolve_symbol
 from tapewatch.models import (
     ET,
+    ActivityKind,
     DailyOptionsLedger,
     MarketSession,
     OptionChainLeg,
@@ -425,6 +426,7 @@ class YahooProvider(DataProvider):
                 delta = vol - prev_vol
                 if delta > 0:
                     pr = classify_share_print(
+                        activity=ActivityKind.ESTIMATE,
                         print_id=_make_id("q", spec.display, now.timestamp(), tape_price, delta),
                         symbol=spec.display,
                         source_symbol=spec.tape_symbol,
@@ -452,6 +454,7 @@ class YahooProvider(DataProvider):
                     self._prev_ext_time[spec.tape_symbol] = max(ext_ts, prev_ext or 0)
                 if not emitted_live and prev_ext is not None and ext_ts > prev_ext:
                     pr = classify_share_print(
+                        activity=ActivityKind.ESTIMATE,
                         print_id=_make_id("ext", spec.display, ext_ts, tape_price),
                         symbol=spec.display,
                         source_symbol=spec.tape_symbol,
@@ -627,7 +630,11 @@ class YahooProvider(DataProvider):
             quote = res.get("quote") or {}
             spot = float(
                 quote.get("regularMarketPrice")
-                or (snapshots[spec.display].price if spec.display in snapshots else 0.0)
+                or (
+                    snapshots[spec.display].price
+                    if spec.display in snapshots and not spec.is_proxy
+                    else 0.0
+                )
                 or 0.0
             )
             reg_ts = int(quote.get("regularMarketTime") or 0)
@@ -686,13 +693,13 @@ class YahooProvider(DataProvider):
                         last_px = _pos_float(c.get("lastPrice"))
                         strike = _pos_float(c.get("strike"))
                         trade_ts = int(c.get("lastTradeDate") or 0)
+                        if csym and c.get("volume") == 0:
+                            self._prev_opt_vol.setdefault(csym, 0)
                         if not csym or vol <= 0 or last_px is None or strike is None:
                             continue
 
                         trade_day = (
-                            datetime.fromtimestamp(trade_ts, tz=ET).date()
-                            if trade_ts > 0
-                            else None
+                            datetime.fromtimestamp(trade_ts, tz=ET).date() if trade_ts > 0 else None
                         )
                         # Record every active contract into the strict current-trading-day ledger
                         # BEFORE any table backfill selection runs.
@@ -715,10 +722,13 @@ class YahooProvider(DataProvider):
                         ask = _pos_float(c.get("ask"))
                         iv = _nonneg_float(c.get("impliedVolatility"))
 
-                        prev_vol = self._prev_opt_vol.get(csym)
-                        self._prev_opt_vol[csym] = vol
+                        is_today_trade = trade_day == trading_day
+                        prev_vol = self._prev_opt_vol.get(csym) if is_today_trade else None
+                        if is_today_trade:
+                            # A delayed snapshot must never lower the high water mark.
+                            self._prev_opt_vol[csym] = max(prev_vol or 0, vol)
 
-                        # Live / sleep-gap volume delta -> emit exact missing contracts only
+                        # A reconciliation gap has no reliable intraday timing.
                         if prev_vol is not None and vol > prev_vol:
                             delta = vol - prev_vol
                             pr = classify_option_print(
@@ -729,9 +739,9 @@ class YahooProvider(DataProvider):
                                 contract_type=ctype,
                                 strike=strike,
                                 expiration=exp_day,
-                                timestamp=datetime.fromtimestamp(
-                                    max(trade_ts, int(now.timestamp())), tz=UTC
-                                ),
+                                timestamp=datetime.fromtimestamp(trade_ts, tz=UTC)
+                                if do_backfill
+                                else now,
                                 price=last_px,
                                 size=delta,
                                 bid=bid,
@@ -740,12 +750,12 @@ class YahooProvider(DataProvider):
                                 open_interest=oi,
                                 implied_volatility=iv,
                                 underlying_price=spot if spot > 0 else None,
-                                today=now.date(),
-                                is_live=True,
+                                today=trading_day,
+                                is_live=not do_backfill,
+                                activity=ActivityKind.ESTIMATE,
                             )
                             out_prints.append(pr)
-                        elif do_backfill and prev_vol is None:
-                            is_today_trade = trade_day == trading_day
+                        elif prev_vol is None and (do_backfill or is_today_trade):
                             # During pre-market, Yahoo resets/gaps option bid/ask for the new day
                             # while lastPrice is still from the prior session; avoid misclassifying
                             # prior-day fills against a next-session indicative quote.
@@ -755,11 +765,7 @@ class YahooProvider(DataProvider):
                             is_pre_session = (
                                 sym_snap is not None and sym_snap.session == MarketSession.PRE
                             )
-                            if (
-                                trade_day is not None
-                                and trade_day < trading_day
-                                and is_pre_session
-                            ):
+                            if trade_day is not None and trade_day < trading_day and is_pre_session:
                                 hist_bid = None
                                 hist_ask = None
 
@@ -788,7 +794,7 @@ class YahooProvider(DataProvider):
                                 open_interest=oi,
                                 implied_volatility=iv,
                                 underlying_price=spot if spot > 0 else None,
-                                today=now.date(),
+                                today=trade_day or trading_day,
                                 is_live=False,
                             )
                             if is_today_trade:
@@ -801,14 +807,14 @@ class YahooProvider(DataProvider):
                 snap.daily_options = self._day_ledger.summary_for(spec.display, trading_day)
 
             self._seeded_opt_symbols.add(spec.tape_symbol)
-            if do_backfill:
+            if do_backfill or today_candidates:
                 if today_candidates:
                     # Keep 100% of every contract traded today across the scanned expirations
                     out_prints.extend(pr for _, _, pr in today_candidates)
                 elif prior_candidates:
-                    by_recent = sorted(
-                        prior_candidates, key=lambda x: (x[0], x[1]), reverse=True
-                    )[:20]
+                    by_recent = sorted(prior_candidates, key=lambda x: (x[0], x[1]), reverse=True)[
+                        :20
+                    ]
                     by_prem = sorted(prior_candidates, key=lambda x: x[1], reverse=True)[:12]
                     picked_prior: dict[str, OptionPrint] = {}
                     for _, _, pr in by_recent + by_prem:
@@ -886,7 +892,11 @@ class YahooProvider(DataProvider):
         spot = (
             q_px
             if q_px > 0
-            else (snapshot.price if (snapshot is not None and snapshot.price > 0) else 0.0)
+            else (
+                snapshot.price
+                if (snapshot is not None and not spec.is_proxy and snapshot.price > 0)
+                else 0.0
+            )
         )
         spot_pct = q_pct if q_px > 0 else (snapshot.change_pct if snapshot is not None else 0.0)
 
@@ -1099,6 +1109,7 @@ class YahooProvider(DataProvider):
                                 bid = _pos_float(tick.get("bid")) or (snap.bid if snap else None)
                                 ask = _pos_float(tick.get("ask")) or (snap.ask if snap else None)
                                 pr = classify_share_print(
+                                    activity=ActivityKind.ESTIMATE,
                                     print_id=_make_id(
                                         "ws", sp.display, ts.timestamp(), price, trade_size
                                     ),

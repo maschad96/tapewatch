@@ -8,7 +8,7 @@ from enum import StrEnum
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ET = ZoneInfo("America/New_York")
 
@@ -85,8 +85,24 @@ class MarketSession(StrEnum):
     CLOSED = "CLOSED"
 
 
-class SharePrint(BaseModel):
-    """A single equities shares tape print with order-flow classification."""
+class ActivityKind(StrEnum):
+    EXECUTION = "EXEC"
+    ESTIMATE = "EST"
+    BACKFILL = "HIST"
+    UNKNOWN = "UNK"
+
+    @property
+    def description(self) -> str:
+        return {
+            ActivityKind.EXECUTION: "Individual execution",
+            ActivityKind.ESTIMATE: "Estimated volume update",
+            ActivityKind.BACKFILL: "Historical aggregate",
+            ActivityKind.UNKNOWN: "Legacy record · origin unknown",
+        }[self]
+
+
+class TapePrint(BaseModel):
+    """The source of an observation survives cache hydration and replay."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -96,68 +112,85 @@ class SharePrint(BaseModel):
     timestamp: datetime
     price: float = Field(..., gt=0.0)
     size: int = Field(..., ge=1)
-    notional: float = Field(..., ge=0.0)
     bid: float | None = Field(default=None, ge=0.0)
     ask: float | None = Field(default=None, ge=0.0)
     side: TradeSide
     sentiment: Sentiment
     tags: tuple[str, ...] = ()
     reason: str = ""
-    session: MarketSession = MarketSession.REGULAR
     is_live: bool = True
+    activity: ActivityKind = ActivityKind.UNKNOWN
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_origin(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        kind = data.get("activity", ActivityKind.UNKNOWN)
+        if not data.get("is_live", True):
+            kind = ActivityKind.BACKFILL
+        if kind == ActivityKind.EXECUTION:
+            return data
+        # Pre-scanner caches tagged large cumulative volume as a single whale.
+        # Never infer an execution from a missing source or an old live flag.
+        clean = dict(data)
+        clean["activity"] = kind
+        clean["tags"] = tuple(
+            t for t in data.get("tags", ()) if t not in ("WHALE", "SWEEP", "BLOCK")
+        )
+        if kind == ActivityKind.BACKFILL:
+            clean["is_live"] = False
+        if "activity" not in data:
+            clean["reason"] = "Legacy activity · execution details unavailable"
+        return clean
 
     @field_validator("timestamp")
     @classmethod
     def _ensure_utc(cls, v: datetime) -> datetime:
         return v.replace(tzinfo=UTC) if v.tzinfo is None else v.astimezone(UTC)
+
+    @property
+    def is_observation(self) -> bool:
+        return self.is_live and self.activity in (ActivityKind.EXECUTION, ActivityKind.ESTIMATE)
+
+    @property
+    def display_symbol(self) -> str:
+        return self.symbol if self.symbol == self.source_symbol else self.symbol + "*"
+
+    @property
+    def is_whale(self) -> bool:
+        return self.is_live and self.activity == ActivityKind.EXECUTION and "WHALE" in self.tags
+
+
+class SharePrint(TapePrint):
+    """A shares tape observation with order-flow classification."""
+
+    notional: float = Field(..., ge=0.0)
+    session: MarketSession = MarketSession.REGULAR
 
     @property
     def is_unusual(self) -> bool:
         return any(t in self.tags for t in ("WHALE", "BLOCK", "SWEEP"))
 
-    @property
-    def is_whale(self) -> bool:
-        return "WHALE" in self.tags
 
+class OptionPrint(TapePrint):
+    """An option observation. Size is incremental, volume is cumulative."""
 
-class OptionPrint(BaseModel):
-    """A single options tape / order-flow print with bullish/bearish classification."""
-
-    model_config = ConfigDict(frozen=True)
-
-    id: str
-    symbol: str = Field(..., min_length=1, max_length=12)
-    source_symbol: str = Field(..., min_length=1, max_length=12)
     contract_symbol: str = Field(..., min_length=4, max_length=32)
     contract_type: Literal["CALL", "PUT"]
     strike: float = Field(..., gt=0.0)
     expiration: date
     dte: int = Field(..., ge=0)
-    timestamp: datetime
-    price: float = Field(..., gt=0.0)
-    size: int = Field(..., ge=1)
     premium: float = Field(..., ge=0.0)
-    bid: float | None = Field(default=None, ge=0.0)
-    ask: float | None = Field(default=None, ge=0.0)
     volume: int = Field(..., ge=0)
     open_interest: int = Field(..., ge=0)
     implied_volatility: float | None = Field(default=None, ge=0.0)
     underlying_price: float | None = Field(default=None, gt=0.0)
-    side: TradeSide
-    sentiment: Sentiment
-    tags: tuple[str, ...] = ()
-    reason: str = ""
-    is_live: bool = True
-
-    @field_validator("timestamp")
-    @classmethod
-    def _ensure_utc(cls, v: datetime) -> datetime:
-        return v.replace(tzinfo=UTC) if v.tzinfo is None else v.astimezone(UTC)
 
     @property
     def contract_label(self) -> str:
         exp_str = self.expiration.strftime("%m/%d")
-        strike_str = f"{self.strike:.0f}" if self.strike.is_integer() else f"{self.strike:.1f}"
+        strike_str = f"{self.strike:.3f}".rstrip("0").rstrip(".")
         cp = "C" if self.contract_type == "CALL" else "P"
         return f"{exp_str} {strike_str}{cp}"
 
@@ -165,15 +198,12 @@ class OptionPrint(BaseModel):
     def is_unusual(self) -> bool:
         return any(t in self.tags for t in ("WHALE", "SWEEP", "UNUSUAL"))
 
-    @property
-    def is_whale(self) -> bool:
-        return "WHALE" in self.tags
-
 
 class DailyOptionsSummary(BaseModel):
     """Current trading day Put vs Call totals (trade count, contracts, and dollar notional)."""
 
     trading_day: date
+    estimated: bool = False
     put_trades: int = 0
     put_contracts: int = 0
     put_dollars: float = 0.0
@@ -222,6 +252,7 @@ class DailyOptionsSummary(BaseModel):
         latest_prev = max(prev_days) if prev_days else None
         return cls(
             trading_day=target,
+            estimated=any(s.estimated for s in valid),
             put_trades=sum(s.put_trades for s in valid),
             put_contracts=sum(s.put_contracts for s in valid),
             put_dollars=round(sum(s.put_dollars for s in valid), 2),
@@ -344,6 +375,7 @@ class DailyOptionsLedger:
 
         return DailyOptionsSummary(
             trading_day=trading_day,
+            estimated=True,
             put_trades=put_trades,
             put_contracts=put_contracts,
             put_dollars=round(put_dollars, 2),
@@ -405,6 +437,13 @@ class TickerSnapshot(BaseModel):
     @property
     def options_sentiment(self) -> Sentiment:
         return _score_flow(self.option_bull_dollars, self.option_bear_dollars)
+
+    @property
+    def divergent(self) -> bool:
+        shares, options = self.shares_sentiment, self.options_sentiment
+        return (shares.is_bullish and options.is_bearish) or (
+            shares.is_bearish and options.is_bullish
+        )
 
     @property
     def net_flow_dollars(self) -> float:

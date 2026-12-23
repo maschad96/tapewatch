@@ -12,7 +12,9 @@
 
 <br />
 
-<img src="docs/images/hero-split-tape.png" alt="Tapewatch split-pane Shares Tape and Options Tape TUI" width="100%" />
+<img src="docs/images/midnight-tapes.png" alt="Midnight split tape with watchlist sparklines and inline premium bars" width="100%" />
+
+<sub>The new tape and chain previews use simulated data.</sub>
 
 </div>
 
@@ -22,8 +24,9 @@
 
 Most free market monitors dump delayed prices in a single flat table and leave you guessing whether volume is accumulation or distribution. **Tapewatch** puts a prop-desk style split tape straight in your terminal:
 
-- **Dedicated Split Panes** — Watch the **Shares Tape** (equities time & sales) and **Options Tape** (multi-expiry unusual flow & contracts) simultaneously in separate 50/50 panes, or zoom either pane full-screen with `s` / `o`.
-- **Bullish vs. Bearish Order-Flow Engine** — Classifies every print in real time using the **Lee-Ready Quote/Tick Rule** for equities and **Quote Rule × Call/Put** directional mapping for options, tagging `WHALE`, `BLOCK`, `SWEEP`, `UNUS` (`Vol > OI`), and `0DTE` activity.
+- **Dedicated Split Panes** — Watch the **Shares Tape** (equities time & sales) and **Options Tape** (multi-expiry unusual flow & contracts) in a 45/55 split. Press `s` or `o` to zoom either pane.
+- **Activity scanner** — Press `h` for accelerating contracts, `b` for recent alerts or `Enter` on a chain strike for its captured history. A `≠` by a ticker flags opposing shares and options sentiment.
+- **Order-flow estimates** — TapeWatch infers direction from quotes and price changes. Source labels identify individual executions, estimated volume changes and historical aggregates.
 - **Instant Watchlist Control** — Comes preloaded with `DJI`, `SPY`, `QQQ`, `NVDA`, `META`, `TSLA`, `AMZN`, and `MSFT`. Press `a` to live-validate and add any ticker(s) or `x` to remove them; changes persist atomically to disk.
 - **Zero-Key Live Data Out of the Box** — Streams live Yahoo Finance WebSocket ticks + batched REST quotes, 1-minute intraday backfill with VWAP, and multi-expiry options chains with no API key required — and upgrades seamlessly to **Massive/Polygon** or **Alpaca** when you drop keys into `.env`.
 - **Transparent Classification Inspector** — Highlight any row in either pane to see *why* it was scored bullish, bearish, or neutral (price vs. NBBO, VWAP position, IV, Vol/OI, and Call vs. Put dollar totals).
@@ -32,13 +35,23 @@ Most free market monitors dump delayed prices in a single flat table and leave y
 
 ## Visual Tour
 
-### Single-Ticker Deep Dive (`1`–`9` or click any chip)
+### Reading the tapes
 
-Focus any watched symbol to isolate its Shares Tape, Options Tape, net flow balance, and per-print breakdown:
+- **Watchlist** — Press `1`–`9` or click a chip to focus a ticker. The sparkline shows up to 17 recent prices, newest at right. Index charts use index quotes. The `S` and `O` arrows show shares and options sentiment.
+- **Options flow** — A full bar marks the largest premium among the loaded rows for the current symbol and filter. Half the premium fills half the bar. Loading older rows can change the scale.
+- **Activity** — New live rows briefly brighten. The selected row stays highlighted while you inspect it. In Midnight, amber calls out exceptional activity.
 
-<p align="center">
-  <img src="docs/images/focused-nvda.png" alt="Focused NVDA Shares and Options Tape view" width="100%" />
-</p>
+### Mirrored options chain
+
+Press `c` to open the chain. Read calls on the left and puts on the right against the same strike. The bright strike marks ATM and an asterisk marks max pain. Volume and open interest use separate color scales across both sides of each expiry. Stronger shading indicates a higher concentration. On narrow screens, zoom a leg or select a strike to see more detail.
+
+<img src="docs/images/mirrored-chain.png" alt="Calls and puts mirrored around one strike column, with a vertical ticker sidebar" width="100%" />
+
+### Sidebar and themes
+
+Press `l` to switch between the horizontal watchlist and a scrollable sidebar. Press `y` to choose Midnight, Bloomberg Amber, Monochrome or High Contrast. Use the arrow keys and Enter to apply a theme or Esc to cancel. Layout and theme selections last for the current session.
+
+<img src="docs/images/amber-sidebar.png" alt="Bloomberg Amber theme with NVDA selected in the sidebar" width="100%" />
 
 ### Interactive Watchlist & Built-In Order-Flow Legend
 
@@ -95,14 +108,62 @@ python3 -m venv .venv
 | `0` | Show unified tape across **ALL** watched tickers |
 | `1` – `9` | Focus ticker `#1` through `#9` (or click any watchlist chip) |
 | `[` / `]` | Step to previous / next ticker in the watchlist |
-| `f` | Cycle sentiment filter: `ALL` → `BULLISH` → `BEARISH` → `UNUSUAL` |
-| `s` / `o` | Toggle full-width zoom on **Shares Tape** / **Options Tape** |
+| `l` / `y` | Toggle the watchlist sidebar / select a theme |
+| `f` / `w` | Cycle all, bullish, bearish, unusual and whale filters / toggle whales only |
+| `h` | Hot Contracts. Use `1`, `2`, `3` to rank by 1, 5 or 15 minutes |
+| `b` | Smart Alerts. Press `Space` here to toggle desktop delivery for this session |
+| `g` | Estimated gamma exposure. Use `,` and `.` to step through expirations |
+| `v` / `k` | Intraday flow chart / premium by strike and expiry |
+| `i` | Combine tape filters. `Enter` applies a numeric edit and `Ctrl+R` resets all filters |
+| `z` | Replay a recording. Use `1`, `2`, `3` for 1×, 5× or 20× |
+| `c` | Switch between the tapes and the options chain |
+| `s` / `o` | Zoom shares or options on the tapes, calls or puts in the chain |
+| `Space` / `Enter` | Toggle the current expiry / toggle a highlighted expiry banner |
+| `Enter` on a strike | Inspect the focused call or put. `Tab` switches legs when both exist |
+| `Esc` | Return to the previous screen |
+| `+` / `-` / `n` | Expand all, collapse all or isolate one expiry |
+| `,` / `.` / `m` | Step between expiries or cycle the strike window |
+| `t` / `e` | Jump to the newest or oldest rows |
 | `p` | **Pause / Resume** scrolling (buffers incoming live prints while paused) |
 | `r` | Force an immediate quotes & options chain refresh |
 | `?` | Open the Order-Flow Legend & Shortcuts overlay |
 | `q` | Clean graceful shutdown (closes WebSockets & flushes SQLite WAL) |
 
 ---
+
+## Reading the scanner
+
+<img src="docs/images/hot-contracts.png" alt="Hot Contracts ranked over five minutes, with illustrative activity and source labels" width="100%" />
+
+*Simulated data. The selected row shows totals for all three windows along the bottom.*
+
+### Where the activity comes from
+
+| Kind | What one row represents |
+| :--- | :--- |
+| `EXEC` | An individual trade reported with price, size and time. Only these rows qualify for whale, block and sweep tags. |
+| `EST` | An estimated update. Yahoo options use the increase in cumulative volume multiplied by the latest price and 100. The increase can include many trades. |
+| `HIST` | Historical context such as a one-minute bar, a first options snapshot or volume recovered after a gap. Timing and direction are approximate. |
+| `UNK` | An older cached record with insufficient source information. |
+
+Yahoo share updates can reflect a volume delta or an extended-hours quote change. Polygon options snapshots without a complete last trade use aggregate volume. The daily `EST` bar counts updates and estimates dollars across the covered expirations. Quote-side signals always infer direction.
+
+### Find a contract
+
+- **Hot Contracts** uses `EXEC` and `EST` only. It compares the selected interval with the equal-length interval immediately before it. The score gives equal weight to premium, positive change in dollars per minute and positive change in contracts per minute. Each component is divided by its largest value in the filtered list. `Qty` sums incremental sizes. A mixed-source group shows `EST`. Press `t` to switch between now and the last recorded observation in scope.
+- **Smart Alerts** monitors the entire watchlist independently of display filters. The log holds 250 alerts. A whale requires at least $1M in shares or $250K in option premium. A repeat requires three executions or rising volume updates in the same contract over five minutes. A reversal requires the five-minute options imbalance to change direction, with at least $50K of directional premium and a 20% imbalance on each side of the change. Each alert type has a five-minute cooldown per contract or ticker. Desktop delivery is off at startup and uses macOS notifications or Linux `notify-send` when enabled. The operating system may require notification permission.
+- **Filters** combine minimum premium, inclusive DTE range, moneyness, minimum daily volume divided by open interest and the shared tape signal. ATM covers strikes within 1.5% of the observed underlying price. Missing spot cannot satisfy moneyness, and zero OI cannot satisfy a positive ratio threshold. Option limits apply to the options tape, rankings, chart premium and heatmap. Watchlist totals and the daily bar stay unfiltered.
+- **Contract history** opens from a strike, Hot Contracts or a contract-specific alert. It includes all retained rows for that exact ticker and contract, including rows outside the in-memory tape. Use `r` to refresh or `,` and `.` to page through longer histories.
+
+### Charts and replay
+
+Use `[` and `]` in charts to change ticker and `r` to refresh. Index symbols identify their ETF proxy. The flow chart aligns price, volume-weighted price and cumulative bullish and bearish options premium on a single ET timeline. It uses captured rows and carries the latest value across gaps. Each line has its own vertical scale. The heatmap sums captured calls and puts at each strike and expiry. The displayed date identifies the session being shown.
+
+**Gamma exposure** covers one expiration at a time. The model assumes positive calls and negative puts. Per-leg dollar exposure for a 1% spot move is `gamma × open interest × 100 × spot² × 0.01` before applying the sign. The three largest gross concentrations use absolute exposure. These are estimates because dealer positions are unknown. See the [OptionCharts explanation of the convention](https://optioncharts.io/docs/gamma-exposure).
+
+The flip is the nearest modeled sign change within ±20% of spot. TapeWatch reprices the covered legs using Black–Scholes with fixed IV and OI, a 4.5% rate and a minimum 0.15 day to expiry. Partial results show OI coverage. A missing leg or unavailable gamma appears as a dash. If a leg included at spot lacks IV, the flip is unavailable.
+
+**Replay** uses the selected ticker or watchlist. Press `Space` to pause or restart a finished session, `←` / `→` to step between event times, `Home` / `End` to seek, and `,` / `.` to change dates. The local SQLite store keeps a rolling seven days, pruned at startup. Removing a ticker also removes its recordings. Replay reads the captured timeline without writing rows or generating alerts. Live capture and monitoring continue separately.
 
 ## How Bullish vs. Bearish Flow Is Identified
 
@@ -167,11 +228,21 @@ src/tapewatch/
 ├── __main__.py          # CLI entry point (--health, --tickers, --add, --remove, --list)
 ├── app.py               # Textual async app: dual tables, live polling, pause buffer, zoom, modals
 ├── widgets.py           # HeaderPulseBar, TickerChip, SentimentInspector, Add/Remove/Help modals
-├── styles.tcss          # Dark trading-desk stylesheet (50/50 split grid, semantic flow palette)
+├── styles.tcss          # Tape, chain, watchlist and modal layouts
+├── themes.py            # Shared Textual and Rich color palettes
+├── chain_view.py        # Mirrored columns, expiry banners and volume/OI heatmaps
+├── scanner.py           # Rolling contract rankings, filters, flow series and strike totals
+├── scanner_views.py     # Hot Contracts, Smart Alerts and contract drilldown
+├── alerts.py            # Rolling detection, cooldowns and local desktop delivery
+├── filters.py           # Filter editor
+├── charts.py            # Flow, strike heatmap and gamma screens
+├── gamma.py             # Per-strike exposure and fixed-IV flip calculation
+├── replay.py            # Read-only playback clock
+├── replay_view.py       # Session selection, playback controls and paged tape
 ├── classifier.py        # Lee-Ready equities + Options Quote Rule bullish/bearish engine
 ├── models.py            # Strict Pydantic v2 domain models & flow rollup scoring
 ├── config.py            # pydantic-settings, symbol validation, index proxies, atomic watchlist store
-├── storage.py           # SQLite WAL ring-buffer cache (~/.local/share/tapewatch/tape.db)
+├── storage.py           # SQLite WAL recordings (~/.local/share/tapewatch/tape.db)
 └── providers/
     ├── base.py          # Async DataProvider contract
     ├── yahoo.py         # Pure-Python Yahoo protobuf WS streamer + REST quotes/charts/options

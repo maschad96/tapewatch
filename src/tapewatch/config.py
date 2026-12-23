@@ -75,6 +75,12 @@ def resolve_symbol(symbol: str) -> SymbolSpec:
     return SymbolSpec(display=norm, spot_symbol=norm, tape_symbol=norm)
 
 
+def ticker_label(symbol: str) -> str:
+    """Identify the traded ETF when showing a cash index in the scanner."""
+    proxy = INDEX_PROXIES.get(symbol)
+    return f"{symbol} via {proxy[1]}" if proxy else symbol
+
+
 def parse_ticker_input(raw: str) -> list[str]:
     """Parse comma- or space-separated ticker input into unique normalized symbols."""
     parts = re.split(r"[\s,;]+", raw.strip())

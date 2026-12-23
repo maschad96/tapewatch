@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Literal
 
 from tapewatch.models import (
+    ET,
+    ActivityKind,
     MarketSession,
     OptionChainLeg,
     OptionChainRow,
@@ -53,6 +55,7 @@ def classify_share_print(
     bar_open: float | None = None,
     session: MarketSession = MarketSession.REGULAR,
     is_live: bool = True,
+    activity: ActivityKind = ActivityKind.EXECUTION,
     extra_tags: tuple[str, ...] = (),
 ) -> SharePrint:
     """Classify an equities tape print as BULLISH / BEARISH / NEUTRAL via Lee-Ready rules."""
@@ -99,7 +102,9 @@ def classify_share_print(
     else:
         side, sentiment, reason = _tick_rule(price, prev_price, bar_open, notional, is_live)
 
-    if is_live:
+    if not is_live:
+        activity = ActivityKind.BACKFILL
+    if activity == ActivityKind.EXECUTION:
         if notional >= SHARE_WHALE_NOTIONAL:
             tags.append("WHALE")
         elif notional >= SHARE_BLOCK_NOTIONAL or size >= SHARE_BLOCK_SIZE:
@@ -110,7 +115,10 @@ def classify_share_print(
     if session in (MarketSession.PRE, MarketSession.POST) and "EXT" not in tags:
         tags.append("EXT")
 
+    if activity != ActivityKind.EXECUTION and side not in (TradeSide.UPTICK, TradeSide.DOWNTICK):
+        reason = f"Last price {price:.2f} · inferred side {side.value}"
     return SharePrint(
+        activity=activity,
         id=print_id,
         symbol=symbol,
         source_symbol=source_symbol,
@@ -175,6 +183,7 @@ def classify_option_print(
     underlying_price: float | None = None,
     today: date | None = None,
     is_live: bool = True,
+    activity: ActivityKind = ActivityKind.EXECUTION,
 ) -> OptionPrint:
     """Classify an options tape print using Quote Rule x Call/Put directional mapping.
 
@@ -185,7 +194,11 @@ def classify_option_print(
     - CALL sold   at/below BID  -> BEARISH (call overwriting / bearish cap)
     - MID  (between bid & ask)  -> NEUTRAL
     """
-    ref_day = today or datetime.now().date()
+    if not is_live:
+        activity = ActivityKind.BACKFILL
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=UTC)
+    ref_day = today or timestamp.astimezone(ET).date()
     dte = max(0, (expiration - ref_day).days)
     premium = round(price * size * 100.0, 2)
     tags: list[str] = []
@@ -213,10 +226,11 @@ def classify_option_print(
     is_unusual_vol = volume >= OPTION_UNUSUAL_MIN_VOL and (
         open_interest == 0 or volume > open_interest * 1.25
     )
-    if premium >= OPTION_WHALE_PREMIUM:
-        tags.append("WHALE")
-    if side in (TradeSide.ABOVE_ASK, TradeSide.BELOW_BID) and premium >= OPTION_SWEEP_PREMIUM:
-        tags.append("SWEEP")
+    if activity == ActivityKind.EXECUTION:
+        if premium >= OPTION_WHALE_PREMIUM:
+            tags.append("WHALE")
+        if side in (TradeSide.ABOVE_ASK, TradeSide.BELOW_BID) and premium >= OPTION_SWEEP_PREMIUM:
+            tags.append("SWEEP")
     if is_unusual_vol:
         tags.append("UNUSUAL")
     if dte == 0:
@@ -234,7 +248,7 @@ def classify_option_print(
             tags.append("ITM")
 
     # Map (contract_type, side) -> Sentiment & human-readable explanation
-    strong = (
+    strong = activity == ActivityKind.EXECUTION and (
         premium >= OPTION_WHALE_PREMIUM
         or side in (TradeSide.ABOVE_ASK, TradeSide.BELOW_BID)
         or (is_unusual_vol and premium >= OPTION_SWEEP_PREMIUM)
@@ -262,7 +276,10 @@ def classify_option_print(
             sentiment = Sentiment.NEUTRAL
             reason = f"Puts crossed near mid {quote_ctx}"
 
+    if activity != ActivityKind.EXECUTION:
+        reason = f"Last quote comparison {quote_ctx} · inferred side {side.value}"
     return OptionPrint(
+        activity=activity,
         id=print_id,
         symbol=symbol,
         source_symbol=source_symbol,
@@ -375,7 +392,7 @@ def black_scholes_greeks(
     else:
         delta = _norm_cdf(d1) - 1.0
         theta_yr = -(spot * pdf_d1 * iv) / (2.0 * sqrt_t) + rate * strike * disc * _norm_cdf(-d2)
-    return round(delta, 3), round(gamma, 4), round(theta_yr / 365.0, 4)
+    return round(delta, 3), gamma, round(theta_yr / 365.0, 4)
 
 
 def compute_max_pain(rows: list[OptionChainRow]) -> float | None:
@@ -426,10 +443,7 @@ def build_option_chain_snapshot(
     call_map = {c.strike: c for c in calls}
     put_map = {p.strike: p for p in puts}
     strikes = sorted(set(call_map) | set(put_map))
-    rows = [
-        OptionChainRow(strike=k, call=call_map.get(k), put=put_map.get(k))
-        for k in strikes
-    ]
+    rows = [OptionChainRow(strike=k, call=call_map.get(k), put=put_map.get(k)) for k in strikes]
 
     tot_cv = sum(c.volume for c in calls)
     tot_pv = sum(p.volume for p in puts)

@@ -17,6 +17,13 @@ from tapewatch.providers.yahoo import YahooProvider
 from tapewatch.widgets import ExpiryActionPill, ExpiryPill
 
 
+def test_small_gamma_keeps_precision_for_exposure_aggregation() -> None:
+    _, gamma, _ = black_scholes_greeks(spot=100, strike=140, dte=30, iv=0.30, contract_type="CALL")
+    # Rounding before multiplying by open interest would erase this exposure.
+    assert gamma is not None and 0 < gamma < 0.00005
+    assert gamma * 100_000 * 100**2 == pytest.approx(30_725.71, abs=0.01)
+
+
 def test_black_scholes_greeks_parity_and_signs() -> None:
     c_delta, c_gamma, c_theta = black_scholes_greeks(
         spot=100.0, strike=100.0, dte=30, iv=0.30, contract_type="CALL"
@@ -254,10 +261,7 @@ async def test_live_options_chain_view_toggle_expiry_and_switch_ticker(tmp_path:
         await pilot.press(".")
         for _ in range(40):
             await pilot.pause(0.15)
-            if (
-                app.chain_snapshot is not None
-                and app.chain_snapshot.expiration != first_exp
-            ):
+            if app.chain_snapshot is not None and app.chain_snapshot.expiration != first_exp:
                 break
         assert app.chain_snapshot is not None
         assert app.chain_snapshot.expiration != first_exp

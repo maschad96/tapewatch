@@ -6,16 +6,22 @@ import asyncio
 import contextlib
 import heapq
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
+from functools import partial
 from typing import Literal
 
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, HorizontalScroll, Vertical
-from textual.widgets import Button, DataTable, Footer, Static
+from textual.theme import Theme
+from textual.widgets import Button, DataTable, Static
 
+from tapewatch.alerts import Alert, AlertBook, desktop_command, notification_text, send_desktop
+from tapewatch.chain_view import banner_cells, heat_limits, leg_cells, leg_columns, strike_cell
+from tapewatch.charts import FlowScreen, GammaScreen, HeatmapScreen
 from tapewatch.classifier import (
     classify_leg_quote_side,
     format_count,
@@ -23,8 +29,10 @@ from tapewatch.classifier import (
     format_trade_count,
 )
 from tapewatch.config import Settings, WatchlistStore
+from tapewatch.filters import FiltersModal
 from tapewatch.models import (
     ET,
+    ActivityKind,
     DailyOptionsSummary,
     MarketSession,
     OptionChainLeg,
@@ -38,18 +46,31 @@ from tapewatch.models import (
     resolve_trading_day,
 )
 from tapewatch.providers import DataProvider, YahooProvider, build_provider
+from tapewatch.replay_view import ReplayScreen
+from tapewatch.scanner import OptionFilters
+from tapewatch.scanner_views import (
+    AlertsScreen,
+    ContractScreen,
+    HotScreen,
+)
 from tapewatch.storage import TapeStorage
+from tapewatch.themes import MIDNIGHT, PALETTES, palette
 from tapewatch.widgets import (
     AddTickerModal,
     ChainDataTable,
+    ChainSplit,
     ExpiryActionPill,
     ExpiryPill,
     HeaderPulseBar,
     HelpModal,
     RemoveTickerModal,
     SentimentInspector,
+    ShortcutBar,
+    TapeDataTable,
+    ThemeModal,
     TickerChip,
     format_et_time,
+    premium_bar,
     render_daily_puts_calls,
     sentiment_style,
     side_style,
@@ -95,7 +116,17 @@ class TapeWatchApp(App[None]):
     CSS_PATH = "styles.tcss"
     TITLE = "Tapewatch"
 
+    AUTO_FOCUS = "#shares-table"
     BINDINGS = [
+        Binding("h", "hot_contracts", "Hot Contracts"),
+        Binding("b", "smart_alerts", "Smart Alerts"),
+        Binding("g", "gamma", "Gamma Exposure"),
+        Binding("v", "flow_chart", "Flow Chart"),
+        Binding("k", "strike_heatmap", "Strike Heatmap"),
+        Binding("z", "replay", "Session Replay"),
+        Binding("i", "custom_filters", "Custom Filters"),
+        Binding("l", "toggle_sidebar", "Sidebar"),
+        Binding("y", "select_theme", "Theme"),
         Binding("a", "add_ticker", "Add Ticker"),
         Binding("x", "remove_ticker", "Remove Ticker"),
         Binding("d", "remove_ticker", "Remove", show=False),
@@ -145,6 +176,11 @@ class TapeWatchApp(App[None]):
         enable_background_tasks: bool = True,
     ) -> None:
         super().__init__()
+        for key, colors in PALETTES.items():
+            self.register_theme(colors.theme(key))
+        self.theme = "midnight"
+        self.sidebar = False
+        self._premium_max = 0.0
         self.settings = settings or Settings()
         self.watchlist_store = WatchlistStore(self.settings.resolved_watchlist_path)
         self.storage = TapeStorage(
@@ -183,6 +219,11 @@ class TapeWatchApp(App[None]):
         self._options_scroll_held: bool = False
         self._dirty_ui: bool = False
         self._dirty_metrics: bool = False
+        self.alerts = AlertBook()
+        self.desktop_enabled = False
+        self._last_notification = float("-inf")
+        self._pending_alerts: list[Alert] = []
+        self.option_filters = OptionFilters()
         self._inspected_item: tuple[Literal["share", "option"], str] | None = None
 
         self.active_ticker: str | None = None  # None = ALL watched tickers
@@ -204,6 +245,7 @@ class TapeWatchApp(App[None]):
         self._chain_row_order: list[str] = []
         self._chain_gen: int = 0
         self._chain_refresh_cursor: int = 0
+        self._chain_width = 0
         self._syncing_chain_scroll: bool = False
         self._chain_expiry_bar_sym: str | None = None
         self._chain_expiry_bar_exps: tuple[date, ...] = ()
@@ -247,43 +289,49 @@ class TapeWatchApp(App[None]):
         merged.sort(key=lambda p: (p.timestamp, p.premium), reverse=True)
         return merged
 
+    def get_theme_variable_defaults(self) -> dict[str, str]:
+        return MIDNIGHT.variables()
+
     def compose(self) -> ComposeResult:
         yield HeaderPulseBar(id="header-bar")
-        yield HorizontalScroll(id="watchlist-strip")
-        with Horizontal(id="tapes-container"):
-            with Vertical(id="shares-pane", classes="tape-pane"):
-                yield Static("SHARES TAPE", id="shares-header", classes="pane-header")
-                yield DataTable(id="shares-table", cursor_type="row", zebra_stripes=True)
-            with Vertical(id="options-pane", classes="tape-pane"):
-                yield Static("OPTIONS TAPE", id="options-header", classes="pane-header")
-                yield Static("DAY PUTS vs CALLS", id="options-day-bar", classes="pane-subbar")
-                yield DataTable(id="options-table", cursor_type="row", zebra_stripes=True)
-        with Vertical(id="chain-pane", classes="hidden"):
-            yield Static("OPTIONS CHAIN", id="chain-header", classes="pane-header")
-            yield Static("", id="chain-stats-bar")
-            yield HorizontalScroll(id="chain-expiry-bar")
-            with Horizontal(id="chain-split-container"):
-                with Vertical(id="chain-calls-pane", classes="tape-pane"):
-                    yield Static("CALLS CHAIN", id="chain-calls-header", classes="pane-header")
-                    yield ChainDataTable(
-                        id="chain-calls-table", cursor_type="row", zebra_stripes=True
-                    )
-                with Vertical(id="chain-puts-pane", classes="tape-pane"):
-                    yield Static("PUTS CHAIN", id="chain-puts-header", classes="pane-header")
-                    yield ChainDataTable(
-                        id="chain-puts-table", cursor_type="row", zebra_stripes=True
-                    )
+        with Horizontal(id="workspace"):
+            yield HorizontalScroll(id="watchlist-strip")
+            with Horizontal(id="tapes-container"):
+                with Vertical(id="shares-pane", classes="tape-pane"):
+                    yield Static("SHARES TAPE", id="shares-header", classes="pane-header")
+                    yield Static("", id="shares-day-bar", classes="pane-subbar")
+                    yield TapeDataTable(id="shares-table")
+                with Vertical(id="options-pane", classes="tape-pane"):
+                    yield Static("OPTIONS TAPE", id="options-header", classes="pane-header")
+                    yield Static("", id="options-day-bar", classes="pane-subbar")
+                    yield TapeDataTable(id="options-table")
+            with Vertical(id="chain-pane", classes="hidden"):
+                yield Static("OPTIONS CHAIN", id="chain-header", classes="pane-header")
+                yield Static("", id="chain-stats-bar")
+                yield HorizontalScroll(id="chain-expiry-bar")
+                with ChainSplit(id="chain-split-container"):
+                    for side in ("calls", "strike", "puts"):
+                        with Vertical(id=f"chain-{side}-pane", classes="chain-leg"):
+                            yield Static("", id=f"chain-{side}-header", classes="pane-header")
+                            yield ChainDataTable(
+                                id=f"chain-{side}-table",
+                                cursor_type="row",
+                                zebra_stripes=True,
+                                cursor_foreground_priority="renderable",
+                                cell_padding=0,
+                            )
         yield SentimentInspector(id="inspector")
-        yield Footer()
+        yield ShortcutBar(id="shortcuts")
 
     async def on_mount(self) -> None:
         self._setup_tables()
+        self.theme_changed_signal.subscribe(self, self._repaint_theme)
         await self._rebuild_watchlist_strip()
 
         # Prune stale multi-day history off the UI thread and hydrate recent per-symbol today rows
         today_day = resolve_trading_day()
         self._active_day = today_day
-        await asyncio.to_thread(self.storage.prune_older_than, 2)
+        await asyncio.to_thread(self.storage.prune_older_than, 7)
         cached_sh, cached_op = await asyncio.to_thread(
             self._load_startup_cache, list(self.tickers), today_day
         )
@@ -292,7 +340,10 @@ class TapeWatchApp(App[None]):
         if cached_op:
             self._ingest_options(cached_op, persist=False)
             # Seed already-recorded option volumes so mid-day reloads reconcile only gaps
-            self.provider.seed_captured_option_volumes(self._captured_option_volumes_today())
+            volumes = await asyncio.to_thread(
+                self.storage.volume_baselines, self.tickers, today_day
+            )
+            self.provider.seed_captured_option_volumes(volumes)
 
         self._recompute_flow_metrics()
         self._render_all(reset_scroll=True)
@@ -344,41 +395,85 @@ class TapeWatchApp(App[None]):
             self.storage.close()
 
     def _setup_tables(self) -> None:
-        sh = self.query_one("#shares-table", DataTable)
-        sh.add_columns("Time", "Sym", "Price", "Size", "Value", "Side", "Signal", "Tag")
+        for table_id, labels in (
+            ("shares", ("Time", "Kind", "Sym", "Price", "Size", "Value", "Side", "Signal", "Tag")),
+            (
+                "options",
+                (
+                    "Time",
+                    "Kind",
+                    "Sym",
+                    "Contract",
+                    "Px",
+                    "Vol/OI",
+                    "Prem",
+                    "Flow",
+                    "Side",
+                    "Signal",
+                    "Tag",
+                ),
+            ),
+        ):
+            table = self.query_one(f"#{table_id}-table", TapeDataTable)
+            for label in labels:
+                numeric = label in {"Price", "Size", "Value", "Px", "Vol/OI", "Prem"}
+                table.add_column(
+                    Text(" " + label, justify="right" if numeric else "left"),
+                    key=label,
+                    width=9 if label == "Flow" else None,
+                )
+        for chain_table in self.query(ChainDataTable):
+            self.watch(chain_table, "scroll_y", partial(self._sync_chain_scroll, chain_table))
 
-        op = self.query_one("#options-table", DataTable)
-        op.add_columns("Time", "Sym", "Contract", "Px", "Vol/OI", "Prem", "Side", "Signal", "Tag")
+    def _set_footer(self) -> None:
+        footer = self.query_one(ShortcutBar)
+        footer.chain = self.chain_mode
+        footer.paused = self.paused
+        footer.sidebar = self.sidebar
+        footer.refresh()
 
-        chain_cols = (
-            "Strike",
-            "Last",
-            "Bid",
-            "Ask",
-            "@Bid",
-            "@Ask",
-            "Vol",
-            "OI",
-            "Prem",
-            "IV",
-            "Δ",
-        )
-        self.query_one("#chain-calls-table", DataTable).add_columns(*chain_cols)
-        self.query_one("#chain-puts-table", DataTable).add_columns(*chain_cols)
-        self.watch(
-            self.query_one("#chain-calls-table", DataTable),
-            "scroll_y",
-            self._on_calls_chain_scroll,
-        )
-        self.watch(
-            self.query_one("#chain-puts-table", DataTable),
-            "scroll_y",
-            self._on_puts_chain_scroll,
-        )
+    def action_toggle_sidebar(self) -> None:
+        self.sidebar = not self.sidebar
+        strip = self.query_one("#watchlist-strip", HorizontalScroll)
+        strip.set_class(self.sidebar, "sidebar")
+        strip.scroll_to(x=0, y=0, animate=False, immediate=True)
+        self._set_footer()
+        self.call_after_refresh(self._resize_display)
+
+    def _reveal_ticker(self) -> None:
+        for chip in self.query(TickerChip):
+            if chip.has_class("active"):
+                chip.scroll_visible(animate=False)
+                return
+
+    def action_select_theme(self) -> None:
+        def apply(selection: str | None) -> None:
+            if selection is not None:
+                self.theme = selection
+
+        self.push_screen(ThemeModal(), apply)
+
+    def _repaint_theme(self, theme: Theme) -> None:
+        # Existing Rich cells keep their colors until updated. Recolor in place,
+        # including held history, without moving the user's cursor or scroll offset.
+        shares = self.query_one("#shares-table", TapeDataTable)
+        options = self.query_one("#options-table", TapeDataTable)
+        for sh in self._visible_shares.values():
+            for col, cell in zip(shares.columns, self._share_cells(sh), strict=True):
+                shares.update_cell(sh.id, col, cell)
+        for op in self._visible_options.values():
+            for col, cell in zip(options.columns, self._option_cells(op), strict=True):
+                options.update_cell(op.id, col, cell)
+        self._render_all()
+        self._refresh_expiry_pills()
+        if self.chain_mode:
+            self._render_chain_pane()
+        self._set_footer()
 
     async def _rebuild_watchlist_strip(self) -> None:
         strip = self.query_one("#watchlist-strip", HorizontalScroll)
         await strip.remove_children()
+        strip.remove_class("compact")
 
         all_chip = TickerChip(None, hotkey="0")
         all_chip.set_active(self.active_ticker is None)
@@ -390,7 +485,7 @@ class TapeWatchApp(App[None]):
             chip.set_active(self.active_ticker == sym)
             await strip.mount(chip)
 
-        await strip.mount(Button("+ Add", id="add-chip-btn"))
+        await strip.mount(Button("+ Add", id="add-chip-btn", tooltip="Add ticker (a)"))
         self._refresh_chips()
 
     async def _bootstrap_and_poll(self) -> None:
@@ -454,7 +549,7 @@ class TapeWatchApp(App[None]):
             for sym, snap in snaps.items():
                 self.snapshots[sym] = snap
             if delta_shares:
-                self._ingest_shares(delta_shares, persist=True)
+                self._ingest_shares(delta_shares, persist=True, scan=not initial)
 
             if initial:
                 init_shares = await self.provider.fetch_initial_shares(self.tickers, self.snapshots)
@@ -472,14 +567,14 @@ class TapeWatchApp(App[None]):
                             if (p.symbol, int(p.timestamp.timestamp()) // 60) not in live_minutes
                         ]
                     if init_shares:
-                        self._ingest_shares(init_shares, persist=True)
+                        self._ingest_shares(init_shares, persist=True, scan=False)
 
             if include_options:
                 opt_prints = await self.provider.fetch_options_tape(
                     self.tickers, self.snapshots, initial=initial
                 )
                 if opt_prints:
-                    self._ingest_options(opt_prints, persist=True)
+                    await self._capture_options(opt_prints, initial=initial)
                 if self.chain_mode and self.chain_symbol:
                     await self._refresh_open_chain_expirations(force=False)
 
@@ -527,6 +622,8 @@ class TapeWatchApp(App[None]):
         today_day = resolve_trading_day()
         if today_day > self._active_day:
             self._active_day = today_day
+            self.alerts = AlertBook()
+            self._pending_alerts.clear()
             self._shares_by_sym.clear()
             self._options_by_sym.clear()
             self._flow_stats.clear()
@@ -660,7 +757,44 @@ class TapeWatchApp(App[None]):
                 for old in evicted:
                     self._option_ids.discard(old.id)
 
-    def _ingest_shares(self, prints: list[SharePrint], *, persist: bool) -> None:
+    def _scan_alerts(self, fresh: Iterable[SharePrint | OptionPrint]) -> None:
+        hits = self.alerts.observe(fresh, datetime.now(UTC))
+        if not hits or not self.is_running:
+            return
+        waiting = bool(self._pending_alerts)
+        self._pending_alerts.extend(hits)
+        if waiting:
+            return
+        remaining = self._last_notification + 10 - time.monotonic()
+        if remaining > 0:
+            self.set_timer(remaining, self._deliver_alerts)
+        else:
+            self._deliver_alerts()
+
+    def _deliver_alerts(self) -> None:
+        if not self._pending_alerts:
+            return
+        self._last_notification = time.monotonic()
+        message = notification_text(self._pending_alerts)
+        self._pending_alerts.clear()
+        if len(self.screen_stack) == 1:
+            self.notify(message, title="Smart Alerts  ·  b", timeout=3)
+        if self.desktop_enabled:
+            self.run_worker(self._desktop_alert(message))
+
+    async def _desktop_alert(self, message: str) -> None:
+        if not await send_desktop(message):
+            self.desktop_enabled = False
+            self.notify("Desktop delivery failed. Alerts remain in TapeWatch.", severity="warning")
+
+    def toggle_desktop(self) -> None:
+        if not self.desktop_enabled and not desktop_command(""):
+            self.notify("Desktop notifications unavailable on this system.", severity="warning")
+            return
+        self.desktop_enabled = not self.desktop_enabled
+        self._pending_alerts.clear()
+
+    def _ingest_shares(self, prints: list[SharePrint], *, persist: bool, scan: bool = True) -> None:
         self._roll_trading_day_if_needed()
         fresh: list[SharePrint] = []
         for p in prints:
@@ -672,6 +806,8 @@ class TapeWatchApp(App[None]):
             return
 
         if persist:
+            if scan:
+                self._scan_alerts(fresh)
             if self._enable_bg:
                 self._pending_db_shares.extend(fresh)
             else:
@@ -682,8 +818,32 @@ class TapeWatchApp(App[None]):
             return
 
         self._store_shares_per_symbol(fresh)
+        if (
+            persist
+            and scan
+            and self.is_running
+            and not self.chain_mode
+            and len(self.screen_stack) == 1
+        ):
+            self.query_one("#shares-table", TapeDataTable).flag_arrivals(fresh)
 
-    def _ingest_options(self, prints: list[OptionPrint], *, persist: bool) -> None:
+    async def _capture_options(self, prints: list[OptionPrint], *, initial: bool) -> None:
+        prior = [
+            p
+            for p in prints
+            if p.activity == ActivityKind.BACKFILL
+            and p.timestamp.astimezone(ET).date() < self._active_day
+        ]
+        if prior:
+            cached, gaps = await asyncio.to_thread(self.storage.reconcile_prior, prior)
+            self._ingest_options(cached, persist=False)
+            historical = {op.id for op in prior}
+            prints = [op for op in prints if op.id not in historical] + gaps
+        self._ingest_options(prints, persist=True, scan=not initial)
+
+    def _ingest_options(
+        self, prints: list[OptionPrint], *, persist: bool, scan: bool = True
+    ) -> None:
         self._roll_trading_day_if_needed()
         fresh: list[OptionPrint] = []
         for p in prints:
@@ -695,6 +855,8 @@ class TapeWatchApp(App[None]):
             return
 
         if persist:
+            if scan:
+                self._scan_alerts(fresh)
             if self._enable_bg:
                 self._pending_db_options.extend(fresh)
             else:
@@ -705,49 +867,29 @@ class TapeWatchApp(App[None]):
             return
 
         self._store_options_per_symbol(fresh)
+        if (
+            persist
+            and scan
+            and self.is_running
+            and not self.chain_mode
+            and len(self.screen_stack) == 1
+        ):
+            self.query_one("#options-table", TapeDataTable).flag_arrivals(fresh)
 
     def _recompute_flow_metrics(self) -> None:
         """Full rebuild of per-symbol flow stats (called on startup/rollover/remove/eviction)."""
-        today_day = resolve_trading_day()
-        self._active_day = today_day
+        self._active_day = resolve_trading_day()
         self._flow_stats.clear()
         self._contract_flow.clear()
 
-        for sym, sh_list in self._shares_by_sym.items():
-            day_sh = [p for p in sh_list if p.timestamp.astimezone(ET).date() == today_day]
-            active_sh = day_sh if day_sh else sh_list
-            st = self._flow_stats.setdefault(sym, _SymbolFlowStats())
-            for pr in active_sh:
-                if pr.sentiment.is_bullish:
-                    st.share_bull_dollars += pr.notional
-                    st.share_bull_count += 1
-                elif pr.sentiment.is_bearish:
-                    st.share_bear_dollars += pr.notional
-                    st.share_bear_count += 1
-
-        for sym, op_list in self._options_by_sym.items():
-            day_op = [p for p in op_list if p.timestamp.astimezone(ET).date() == today_day]
-            active_op = day_op if day_op else op_list
-            st = self._flow_stats.setdefault(sym, _SymbolFlowStats())
-            for opt in active_op:
-                if day_op:
-                    self._record_contract_flow(opt)
-                if opt.contract_type == "CALL":
-                    st.option_call_dollars += opt.premium
-                else:
-                    st.option_put_dollars += opt.premium
-                if opt.sentiment.is_bullish:
-                    st.option_bull_dollars += opt.premium
-                    st.option_bull_count += 1
-                    if opt.premium > st.top_bull_prem:
-                        st.top_bull_prem = opt.premium
-                        st.top_bull_contract = opt.contract_label
-                elif opt.sentiment.is_bearish:
-                    st.option_bear_dollars += opt.premium
-                    st.option_bear_count += 1
-                    if opt.premium > st.top_bear_prem:
-                        st.top_bear_prem = opt.premium
-                        st.top_bear_contract = opt.contract_label
+        # Keep the same ET session boundary on rebuild as on live ingest. A prior
+        # session's options must never create divergence with today's shares.
+        for shares in self._shares_by_sym.values():
+            for share in shares:
+                self._apply_share_to_stats(share)
+        for options in self._options_by_sym.values():
+            for option in options:
+                self._apply_option_to_stats(option)
 
         self._sync_stats_to_snapshots()
 
@@ -786,6 +928,11 @@ class TapeWatchApp(App[None]):
     def _matches_filter(self, item: SharePrint | OptionPrint) -> bool:
         if self.active_ticker is not None and item.symbol != self.active_ticker:
             return False
+        return self.matches_signal(item)
+
+    def matches_signal(self, item: SharePrint | OptionPrint) -> bool:
+        if isinstance(item, OptionPrint) and not self.option_filters.matches(item):
+            return False
         if self.sentiment_filter == SentimentFilter.BULLISH:
             return item.sentiment.is_bullish
         if self.sentiment_filter == SentimentFilter.BEARISH:
@@ -807,6 +954,8 @@ class TapeWatchApp(App[None]):
             return
         sh_table = self.query_one("#shares-table", DataTable)
         op_table = self.query_one("#options-table", DataTable)
+        for tape in self.query(TapeDataTable):
+            tape.expire_arrivals()
         resumed = False
 
         if self._shares_scroll_held and sh_table.scroll_target_y <= 0.5:
@@ -841,48 +990,67 @@ class TapeWatchApp(App[None]):
         self._dirty_ui = False
         self._render_all(reset_scroll=False)
 
+    @staticmethod
+    def _share_cells(pr: SharePrint) -> tuple[Text, ...]:
+        p = palette()
+        symbol = pr.display_symbol
+        return (
+            Text(" " + format_et_time(pr.timestamp), style=p.muted),
+            Text(" " + pr.activity.value, style=p.accent if pr.is_observation else p.dim),
+            Text(" " + symbol, style=f"bold {p.ink}"),
+            Text(f" {pr.price:.2f}", style=p.text, justify="right"),
+            Text(" " + format_count(pr.size), style=p.text, justify="right"),
+            Text(
+                " " + format_dollars(pr.notional),
+                style=f"bold {p.hot}" if pr.is_unusual else p.text,
+                justify="right",
+            ),
+            Text(" " + pr.side.value, style=side_style(pr.side.value)),
+            Text(" " + pr.sentiment.short_label, style=sentiment_style(pr.sentiment)),
+            Text(" " + " ".join(pr.tags[:2]), style=f"bold {p.hot}" if pr.is_unusual else p.dim),
+        )
+
     def _add_share_row(self, table: DataTable[Text], pr: SharePrint) -> None:
         self._visible_shares[pr.id] = pr
-        sym_lbl = f"{pr.symbol}*" if pr.symbol != pr.source_symbol else pr.symbol
-        tag_txt = " ".join(pr.tags[:2])
-        table.add_row(
-            Text(format_et_time(pr.timestamp), style="#94a3b8"),
-            Text(sym_lbl, style="bold #f8fafc"),
-            Text(f"{pr.price:.2f}", style="#e2e8f0"),
-            Text(format_count(pr.size), style="#cbd5e1"),
+        table.add_row(*self._share_cells(pr), key=pr.id)
+
+    def _flow_bar(self, pr: OptionPrint) -> Text:
+        return Text(
+            " " + premium_bar(pr.premium, self._premium_max), style=sentiment_style(pr.sentiment)
+        )
+
+    def _option_cells(self, pr: OptionPrint) -> tuple[Text, ...]:
+        p = palette()
+        symbol = pr.display_symbol
+        cp_style = f"bold {p.accent}" if pr.contract_type == "CALL" else f"bold {p.put}"
+        vol_oi = f"{format_count(pr.volume)}/{format_count(pr.open_interest)}"
+        tag_map = {"WHALE": "WHL", "SWEEP": "SWP", "UNUSUAL": "UNUS"}
+        tag = tag_map.get(pr.tags[0], pr.tags[0]) if pr.tags else ""
+        return (
+            Text(" " + format_et_time(pr.timestamp), style=p.muted),
+            Text(" " + pr.activity.value, style=p.accent if pr.is_observation else p.dim),
+            Text(" " + symbol, style=f"bold {p.ink}"),
+            Text(" " + pr.contract_label, style=cp_style),
+            Text(f" {pr.price:.2f}", style=p.text, justify="right"),
             Text(
-                format_dollars(pr.notional),
-                style="bold #f59e0b" if pr.is_unusual else "#e2e8f0",
+                " " + vol_oi,
+                style=f"bold {p.hot}" if "UNUSUAL" in pr.tags else p.text,
+                justify="right",
             ),
-            Text(pr.side.value, style=side_style(pr.side.value)),
-            Text(pr.sentiment.short_label, style=sentiment_style(pr.sentiment)),
-            Text(tag_txt, style="bold #f59e0b" if pr.is_unusual else "#64748b"),
-            key=pr.id,
+            Text(
+                " " + format_dollars(pr.premium),
+                style=f"bold {p.hot}" if pr.is_unusual else p.text,
+                justify="right",
+            ),
+            self._flow_bar(pr),
+            Text(" " + pr.side.value, style=side_style(pr.side.value)),
+            Text(" " + pr.sentiment.short_label, style=sentiment_style(pr.sentiment)),
+            Text(" " + tag, style=f"bold {p.hot}" if pr.is_unusual else p.dim),
         )
 
     def _add_option_row(self, table: DataTable[Text], pr: OptionPrint) -> None:
         self._visible_options[pr.id] = pr
-        sym_lbl = f"{pr.symbol}*" if pr.symbol != pr.source_symbol else pr.symbol
-        cp_style = "bold #38bdf8" if pr.contract_type == "CALL" else "bold #e879f9"
-        vol_oi = f"{format_count(pr.volume)}/{format_count(pr.open_interest)}"
-        vol_hot = pr.volume > pr.open_interest and pr.volume >= 500
-        tag_map = {"WHALE": "WHL", "SWEEP": "SWP", "UNUSUAL": "UNUS"}
-        tags_short = tag_map.get(pr.tags[0], pr.tags[0]) if pr.tags else ""
-        table.add_row(
-            Text(format_et_time(pr.timestamp), style="#94a3b8"),
-            Text(sym_lbl, style="bold #f8fafc"),
-            Text(pr.contract_label, style=cp_style),
-            Text(f"{pr.price:.2f}", style="#e2e8f0"),
-            Text(vol_oi, style="bold #f59e0b" if vol_hot else "#cbd5e1"),
-            Text(
-                format_dollars(pr.premium),
-                style="bold #f59e0b" if pr.is_unusual else "#e2e8f0",
-            ),
-            Text(pr.side.value, style=side_style(pr.side.value)),
-            Text(pr.sentiment.short_label, style=sentiment_style(pr.sentiment)),
-            Text(tags_short, style="bold #f59e0b" if pr.is_unusual else "#64748b"),
-            key=pr.id,
-        )
+        table.add_row(*self._option_cells(pr), key=pr.id)
 
     def _append_older_shares(self, step: int = TABLE_PAGE_STEP) -> int:
         """Append older share prints of today to the bottom without disturbing scroll_y."""
@@ -931,6 +1099,11 @@ class TapeWatchApp(App[None]):
         chunk = older[: min(step, room)]
         if not chunk:
             return 0
+        peak = max(op.premium for op in chunk)
+        if peak > self._premium_max:
+            self._premium_max = peak
+            for op in self._visible_options.values():
+                table.update_cell(op.id, "Flow", self._flow_bar(op))
         with table.prevent(DataTable.RowHighlighted):
             for pr in chunk:
                 self._add_option_row(table, pr)
@@ -942,6 +1115,8 @@ class TapeWatchApp(App[None]):
         if reset_scroll:
             self._shares_display_limit = TABLE_INITIAL_ROWS
             self._options_display_limit = TABLE_INITIAL_ROWS
+            for tape in self.query(TapeDataTable):
+                tape.arrivals.clear()
         self._render_header()
         self._refresh_chips()
         self._render_shares_table(reset_scroll=reset_scroll)
@@ -949,9 +1124,10 @@ class TapeWatchApp(App[None]):
         self._render_inspector()
 
     def _render_header(self) -> None:
+        scope = self.chain_symbol if self.chain_mode else self.active_ticker
         snaps = (
-            [self.snapshots[self.active_ticker]]
-            if self.active_ticker and self.active_ticker in self.snapshots
+            [self.snapshots[scope]]
+            if scope and scope in self.snapshots
             else list(self.snapshots.values())
         )
         bull_d = sum(s.share_bull_dollars + s.option_bull_dollars for s in snaps)
@@ -972,13 +1148,27 @@ class TapeWatchApp(App[None]):
             bull_dollars=bull_d,
             bear_dollars=bear_d,
             sentiment_filter=self.sentiment_filter,
-            active_ticker=self.active_ticker,
+            unread=self.alerts.unread,
+            active_ticker=scope,
             paused=self.paused,
             queued=len(self._paused_shares) + len(self._paused_options),
             last_error=self.last_error,
         )
 
+    def on_resize(self) -> None:
+        if self.is_running and self.query("#add-chip-btn"):
+            self.call_after_refresh(self._resize_display)
+
+    def _resize_display(self) -> None:
+        self._render_all()
+        self.call_after_refresh(self._reveal_ticker)
+
     def _refresh_chips(self) -> None:
+        strip = self.query_one("#watchlist-strip", HorizontalScroll)
+        compact = not self.sidebar and (len(self.tickers) + 1) * 22 + 11 > self.size.width
+        if strip.has_class("compact") != compact and strip.query(Button):
+            strip.set_class(compact, "compact")
+            strip.query_one(Button).label = "+" if compact else "+ Add"
         all_bull = sum(
             s.share_bull_dollars + s.option_bull_dollars for s in self.snapshots.values()
         )
@@ -986,11 +1176,17 @@ class TapeWatchApp(App[None]):
             s.share_bear_dollars + s.option_bear_dollars for s in self.snapshots.values()
         )
         for chip in self.query(TickerChip):
-            chip.set_active(chip.symbol == self.active_ticker)
+            chip.inner_width = 14 if compact else 17
+            active = chip.symbol == (self.chain_symbol if self.chain_mode else self.active_ticker)
+            if active and not chip.has_class("active"):
+                self.call_after_refresh(self._reveal_ticker)
+            chip.set_active(active)
             if chip.symbol is None:
                 chip.refresh_all_chip(len(self.tickers), all_bull, all_bear)
             else:
-                chip.refresh_snapshot(self.snapshots.get(chip.symbol))
+                chip.refresh_snapshot(
+                    self.snapshots.get(chip.symbol), self._shares_by_sym.get(chip.symbol, [])
+                )
 
     def _scoped_shares_view(
         self, limit: int
@@ -1038,7 +1234,7 @@ class TapeWatchApp(App[None]):
         """Return (top_rows, total_count, bull_d, bear_d, earliest_ts, latest_ts) fast."""
         syms = [self.active_ticker] if self.active_ticker is not None else list(self.tickers)
 
-        if self.sentiment_filter == SentimentFilter.ALL:
+        if self.sentiment_filter == SentimentFilter.ALL and not self.option_filters.label:
             total_count = 0
             earliest: datetime | None = None
             latest: datetime | None = None
@@ -1072,7 +1268,37 @@ class TapeWatchApp(App[None]):
         latest = all_rows[0].timestamp if all_rows else None
         return all_rows[:limit], len(all_rows), bull_d, bear_d, earliest, latest
 
+    def _tape_header(
+        self, name: str, bull: float, bear: float, total: int, span: str, pending: int | None
+    ) -> None:
+        p = palette()
+        header = self.query_one(f"#{name}-header", Static)
+        width = header.content_size.width or 80
+        hdr = Text(no_wrap=True)
+        accent = p.accent if name == "shares" else p.put
+        hdr.append(f"{name.upper()} TAPE ", style=f"bold {accent}")
+        hdr.append(f"[{self.active_ticker or 'ALL'}] ", style=p.muted)
+        if name == "options" and self.option_filters.label:
+            hdr.append(f"i {self.option_filters.label}  ", style=f"bold {p.accent}")
+        if pending is not None:
+            message = f"HOLD (+{pending} new · ↑ top)" if pending else "SCROLL HOLD (↑ top)"
+            hdr.append(message + "  ", style=f"bold {p.accent}")
+        amounts = Text()
+        amounts.append(f"▲ {format_dollars(bull)} ", style=p.up)
+        amounts.append(f"▼ {format_dollars(bear)}", style=p.down)
+        if len(hdr) + len(amounts) <= width:
+            hdr.append_text(amounts)
+        if pending is None:
+            count = format_trade_count(total)
+            detail = f"  ({count} · {span})" if span else f"  ({count} prints)"
+            if len(hdr) + len(detail) > width:
+                detail = f"  ({count})"
+            if len(hdr) + len(detail) <= width:
+                hdr.append(detail, style=p.muted)
+        header.update(hdr)
+
     def _render_shares_table(self, *, reset_scroll: bool = False) -> None:
+        p = palette()
         table = self.query_one("#shares-table", DataTable)
         rows, total_count, bull_d, bear_d, earliest, latest = self._scoped_shares_view(
             self._shares_display_limit
@@ -1085,52 +1311,44 @@ class TapeWatchApp(App[None]):
             else ""
         )
 
-        # If user has scrolled down inside Shares Tape, freeze its rows so scrolling never jumps
-        is_scrolled_down = not reset_scroll and table.scroll_target_y > 0.5
-        if is_scrolled_down:
-            self._shares_scroll_held = True
-            rendered_set = set(self._rendered_share_keys)
-            pending_new = sum(1 for k in new_keys if k not in rendered_set)
-            hdr = Text()
-            hdr.append("SHARES TAPE ", style="bold #38bdf8")
-            hdr.append(f"[{scope}] ", style="#94a3b8")
-            hdr.append(f"Bull {format_dollars(bull_d)} ", style="#22c55e")
-            hdr.append("vs ", style="#64748b")
-            hdr.append(f"Bear {format_dollars(bear_d)} ", style="#ef4444")
-            if pending_new > 0:
-                hdr.append(f"⏸ HOLD (+{pending_new} new · ↑ top)", style="bold #f59e0b")
-            else:
-                hdr.append("⏸ SCROLL HOLD (↑ top)", style="#f59e0b")
-            self.query_one("#shares-header", Static).update(hdr)
-            return
-
-        self._shares_scroll_held = False
-        hdr = Text()
-        hdr.append("SHARES TAPE ", style="bold #38bdf8")
-        hdr.append(f"[{scope}] ", style="#94a3b8")
-        hdr.append(f"Bull {format_dollars(bull_d)} ", style="#22c55e")
-        hdr.append("vs ", style="#64748b")
-        hdr.append(f"Bear {format_dollars(bear_d)} ", style="#ef4444")
-        count_lbl = (
-            f"({format_trade_count(total_count)} · {span_txt})"
-            if span_txt
-            else f"({format_trade_count(total_count)} prints)"
+        summary = Text(no_wrap=True)
+        net = bull_d - bear_d
+        summary.append("NET ", style=f"bold {p.muted}")
+        summary.append(
+            f"{'+' if net > 0 else ''}{format_dollars(net)}  ",
+            style=p.up if net > 0 else p.down if net < 0 else p.muted,
         )
-        hdr.append(count_lbl, style="#64748b")
-        self.query_one("#shares-header", Static).update(hdr)
+        snap = self.snapshots.get(scope)
+        if snap and snap.vwap:
+            summary.append(f"VWAP {snap.vwap:,.2f}  ", style=p.text)
+        if snap and snap.volume:
+            summary.append(f"Vol {format_count(snap.volume)}", style=p.muted)
+        elif not self.active_ticker:
+            up = sum(s.change_pct > 0 for s in self.snapshots.values())
+            down = sum(s.change_pct < 0 for s in self.snapshots.values())
+            summary.append("WATCHLIST ", style=p.muted)
+            summary.append(f"▲ {up} up  ", style=p.up)
+            summary.append(f"▼ {down} down", style=p.down)
+        self.query_one("#shares-day-bar", Static).update(summary)
+
+        # Freeze the rows, but keep totals live while browsing history.
+        self._shares_scroll_held = not reset_scroll and table.scroll_target_y > 0.5
+        pending = None
+        if self._shares_scroll_held:
+            pending = len(set(new_keys).difference(self._rendered_share_keys))
+        self._tape_header("shares", bull_d, bear_d, total_count, span_txt, pending)
+        if self._shares_scroll_held:
+            return
 
         # Skip rebuilding table completely when visible rows did not change
         if not reset_scroll and new_keys == self._rendered_share_keys:
             return
 
-        selected_key: str | None = None
-        if (
-            not reset_scroll
-            and self._rendered_share_keys
-            and 0 < table.cursor_row < len(self._rendered_share_keys)
-        ):
-            selected_key = self._rendered_share_keys[table.cursor_row]
-
+        selected_key = (
+            self._inspected_item[1]
+            if not reset_scroll and self._inspected_item and self._inspected_item[0] == "share"
+            else None
+        )
         with table.prevent(DataTable.RowHighlighted):
             table.clear(columns=False)
             self._visible_shares.clear()
@@ -1178,10 +1396,12 @@ class TapeWatchApp(App[None]):
         if fallback_syms:
             put_trades = put_contracts = call_trades = call_contracts = 0
             put_dollars = call_dollars = 0.0
+            estimated = False
             for sym in fallback_syms:
                 for pr in self._options_by_sym.get(sym, ()):
                     if pr.timestamp.astimezone(ET).date() != target_day:
                         continue
+                    estimated |= pr.activity != ActivityKind.EXECUTION
                     if pr.contract_type == "PUT":
                         put_trades += 1
                         put_contracts += pr.size
@@ -1193,6 +1413,7 @@ class TapeWatchApp(App[None]):
             summaries.append(
                 DailyOptionsSummary(
                     trading_day=target_day,
+                    estimated=estimated,
                     put_trades=put_trades,
                     put_contracts=put_contracts,
                     put_dollars=round(put_dollars, 2),
@@ -1210,7 +1431,6 @@ class TapeWatchApp(App[None]):
             self._options_display_limit
         )
         new_keys = [p.id for p in rows]
-        scope = self.active_ticker or "ALL"
         span_txt = (
             f"{format_et_time(earliest)[:5]}-{format_et_time(latest)[:5]}"
             if earliest is not None and latest is not None and total_count >= 2
@@ -1221,55 +1441,28 @@ class TapeWatchApp(App[None]):
         day_summary = self._compute_daily_options_summary(self.active_ticker)
         self.query_one("#options-day-bar", Static).update(render_daily_puts_calls(day_summary))
 
-        # Freeze Options table rows while user is scrolled down so scrolling never jumps
-        is_scrolled_down = not reset_scroll and table.scroll_target_y > 0.5
-        if is_scrolled_down:
-            self._options_scroll_held = True
-            rendered_set = set(self._rendered_option_keys)
-            pending_new = sum(1 for k in new_keys if k not in rendered_set)
-            hdr = Text()
-            hdr.append("OPTIONS TAPE ", style="bold #a855f7")
-            hdr.append(f"[{scope}] ", style="#94a3b8")
-            hdr.append(f"Bull {format_dollars(bull_d)} ", style="#22c55e")
-            hdr.append("vs ", style="#64748b")
-            hdr.append(f"Bear {format_dollars(bear_d)} ", style="#ef4444")
-            if pending_new > 0:
-                hdr.append(f"⏸ HOLD (+{pending_new} new · ↑ top)", style="bold #f59e0b")
-            else:
-                hdr.append("⏸ SCROLL HOLD (↑ top)", style="#f59e0b")
-            self.query_one("#options-header", Static).update(hdr)
+        # Freeze the rows, but keep totals live while browsing history.
+        self._options_scroll_held = not reset_scroll and table.scroll_target_y > 0.5
+        pending = None
+        if self._options_scroll_held:
+            pending = len(set(new_keys).difference(self._rendered_option_keys))
+        self._tape_header("options", bull_d, bear_d, total_count, span_txt, pending)
+        if self._options_scroll_held:
             return
-
-        self._options_scroll_held = False
-        hdr = Text()
-        hdr.append("OPTIONS TAPE ", style="bold #a855f7")
-        hdr.append(f"[{scope}] ", style="#94a3b8")
-        hdr.append(f"Bull {format_dollars(bull_d)} ", style="#22c55e")
-        hdr.append("vs ", style="#64748b")
-        hdr.append(f"Bear {format_dollars(bear_d)} ", style="#ef4444")
-        count_lbl = (
-            f"({format_trade_count(total_count)} · {span_txt})"
-            if span_txt
-            else f"({format_trade_count(total_count)} prints)"
-        )
-        hdr.append(count_lbl, style="#64748b")
-        self.query_one("#options-header", Static).update(hdr)
 
         # Skip rebuilding table completely when visible rows did not change
         if not reset_scroll and new_keys == self._rendered_option_keys:
             return
 
-        selected_key: str | None = None
-        if (
-            not reset_scroll
-            and self._rendered_option_keys
-            and 0 < table.cursor_row < len(self._rendered_option_keys)
-        ):
-            selected_key = self._rendered_option_keys[table.cursor_row]
-
+        selected_key = (
+            self._inspected_item[1]
+            if not reset_scroll and self._inspected_item and self._inspected_item[0] == "option"
+            else None
+        )
         with table.prevent(DataTable.RowHighlighted):
             table.clear(columns=False)
             self._visible_options.clear()
+            self._premium_max = max((op.premium for op in rows), default=0.0)
             for pr in rows:
                 self._add_option_row(table, pr)
             self._rendered_option_keys = new_keys
@@ -1298,6 +1491,15 @@ class TapeWatchApp(App[None]):
                         return
                     self._show_chain_expiry_in_inspector(exp)
                     return
+        shares = self.query_one("#shares-table", TapeDataTable)
+        options = self.query_one("#options-table", TapeDataTable)
+        item = self._inspected_item
+        shares.inspect_print(
+            item[1] if item and item[0] == "share" and item[1] in self._visible_shares else None
+        )
+        options.inspect_print(
+            item[1] if item and item[0] == "option" and item[1] in self._visible_options else None
+        )
         if self._inspected_item is not None:
             kind, key = self._inspected_item
             if kind == "share" and key in self._visible_shares:
@@ -1322,31 +1524,31 @@ class TapeWatchApp(App[None]):
             return puts_tbl
         return calls_tbl
 
-    def _on_calls_chain_scroll(self, y: float) -> None:
-        if not self.chain_mode or self._syncing_chain_scroll:
+    def _sync_chain_scroll(self, source: ChainDataTable, y: float) -> None:
+        if (
+            not self.chain_mode
+            or self._syncing_chain_scroll
+            or not source.parent
+            or not source.parent.display
+        ):
             return
-        puts_tbl = self.query_one("#chain-puts-table", DataTable)
-        if abs(puts_tbl.scroll_y - y) > 0.01:
-            self._syncing_chain_scroll = True
-            try:
-                puts_tbl.scroll_to(y=y, animate=False, force=True, immediate=True)
-            finally:
-                self._syncing_chain_scroll = False
+        self._syncing_chain_scroll = True
+        try:
+            for table in self.query(ChainDataTable):
+                if table is not source and abs(table.scroll_y - y) > 0.01:
+                    table.scroll_to(y=y, animate=False, force=True, immediate=True)
+        finally:
+            self._syncing_chain_scroll = False
 
-    def _on_puts_chain_scroll(self, y: float) -> None:
-        if not self.chain_mode or self._syncing_chain_scroll:
-            return
-        calls_tbl = self.query_one("#chain-calls-table", DataTable)
-        if abs(calls_tbl.scroll_y - y) > 0.01:
-            self._syncing_chain_scroll = True
-            try:
-                calls_tbl.scroll_to(y=y, animate=False, force=True, immediate=True)
-            finally:
-                self._syncing_chain_scroll = False
+    def on_chain_split_resized(self, event: ChainSplit.Resized) -> None:
+        if self.chain_mode and self.query_one(ChainSplit).size.width != self._chain_width:
+            self._render_chain_pane()
 
     def _reset_chain_for_symbol(self, symbol: str) -> int:
         self._chain_gen += 1
         self.chain_symbol = symbol
+        self._render_header()
+        self._refresh_chips()
         self.chain_expirations = []
         self.chain_snapshots.clear()
         self.chain_expanded.clear()
@@ -1387,9 +1589,7 @@ class TapeWatchApp(App[None]):
             p_bid += pb
         return c_ask, c_bid, p_ask, p_bid
 
-    def _show_chain_row_in_inspector(
-        self, chain: OptionChainSnapshot, row: OptionChainRow
-    ) -> None:
+    def _show_chain_row_in_inspector(self, chain: OptionChainSnapshot, row: OptionChainRow) -> None:
         self.query_one("#inspector", SentimentInspector).show_chain_row(
             chain,
             row,
@@ -1434,12 +1634,20 @@ class TapeWatchApp(App[None]):
         tapes.set_class(self.chain_mode, "hidden")
         chain_pane.set_class(not self.chain_mode, "hidden")
         self._apply_chain_zoom()
+        self._render_header()
+        if not self.chain_mode:
+            self._apply_zoom()
+        self._refresh_chips()
+        self._set_footer()
 
     def _apply_chain_zoom(self) -> None:
         calls_p = self.query_one("#chain-calls-pane", Vertical)
         puts_p = self.query_one("#chain-puts-pane", Vertical)
         calls_p.set_class(self.chain_zoom == "puts", "hidden")
         puts_p.set_class(self.chain_zoom == "calls", "hidden")
+        if self.chain_mode:
+            target = "puts" if self.chain_zoom == "puts" else "calls"
+            self.query_one(f"#chain-{target}-table", ChainDataTable).focus()
 
     async def _rebuild_expiry_bar(self) -> None:
         """Mount clickable bulk buttons (+All, -None, 1 Solo) and one pill per expiration."""
@@ -1489,9 +1697,7 @@ class TapeWatchApp(App[None]):
         await self._rebuild_expiry_bar()
         try:
             snap = self.snapshots.get(symbol)
-            chain = await self.provider.fetch_option_chain(
-                symbol, expiration=None, snapshot=snap
-            )
+            chain = await self.provider.fetch_option_chain(symbol, expiration=None, snapshot=snap)
         except Exception as exc:
             if gen != self._chain_gen:
                 return
@@ -1601,9 +1807,7 @@ class TapeWatchApp(App[None]):
             self._chain_refresh_cursor = (start + 5) % n
             batch = picked
 
-        await self._fetch_chain_expirations(
-            symbol, batch, gen=self._chain_gen, show_loading=force
-        )
+        await self._fetch_chain_expirations(symbol, batch, gen=self._chain_gen, show_loading=force)
 
     def _toggle_chain_expiry(
         self,
@@ -1649,33 +1853,34 @@ class TapeWatchApp(App[None]):
             )
 
     def _render_chain_loading(self, symbol: str, expiration: date | None) -> None:
+        p = palette()
         hdr = Text()
-        hdr.append("OPTIONS CHAIN  ", style="bold #38bdf8")
-        hdr.append(f"{symbol}  ", style="bold #f8fafc")
+        hdr.append("OPTIONS CHAIN  ", style=f"bold {p.accent}")
+        hdr.append(f"{symbol}  ", style=f"bold {p.ink}")
         if expiration is not None:
-            hdr.append(f"Exp {expiration.strftime('%m/%d')}  ", style="#a855f7")
-        hdr.append("Loading live chain...", style="bold #f59e0b")
+            hdr.append(f"Exp {expiration.strftime('%m/%d')}  ", style=p.put)
+        hdr.append("Loading live chain...", style=f"bold {p.accent}")
         self.query_one("#chain-header", Static).update(hdr)
 
     def _render_chain_empty(self, symbol: str, msg: str) -> None:
+        p = palette()
         hdr = Text()
-        hdr.append("OPTIONS CHAIN  ", style="bold #38bdf8")
-        hdr.append(f"{symbol}  ", style="bold #f8fafc")
-        hdr.append("  [1-9 / chips] Switch ticker   [c / Esc] Back to Tapes", style="#64748b")
+        hdr.append("OPTIONS CHAIN  ", style=f"bold {p.accent}")
+        hdr.append(f"{symbol}  ", style=f"bold {p.ink}")
+        hdr.append("  [1-9 / chips] Switch ticker   [c / Esc] Back to Tapes", style=p.dim)
         self.query_one("#chain-header", Static).update(hdr)
-        self.query_one("#chain-stats-bar", Static).update(Text(msg, style="bold #f59e0b"))
-        self.query_one("#chain-calls-table", DataTable).clear(columns=False)
-        self.query_one("#chain-puts-table", DataTable).clear(columns=False)
+        self.query_one("#chain-stats-bar", Static).update(Text(msg, style=f"bold {p.accent}"))
+        for table in self.query(ChainDataTable):
+            table.clear(columns=False)
         self._chain_row_meta.clear()
         self._chain_row_order.clear()
 
     def _render_chain_stats_bar(self, focus_exp: date | None = None) -> None:
         """Render ExpMove, MaxPain, ATM IV, Call/Put Walls & Vol/OI for the focused expiry."""
+        p = palette()
         target_exp = focus_exp or self.chain_active_exp
         chain = (
-            self.chain_snapshots.get(target_exp)
-            if target_exp is not None
-            else None
+            self.chain_snapshots.get(target_exp) if target_exp is not None else None
         ) or self.chain_snapshot
         stats = Text()
         if chain is None:
@@ -1684,59 +1889,65 @@ class TapeWatchApp(App[None]):
                 dte = max(0, (target_exp - today_et).days)
                 stats.append(
                     f"[{target_exp.strftime('%m/%d/%y')} · {dte}DTE]  ",
-                    style="bold #a855f7",
+                    style=f"bold {p.put}",
                 )
             stats.append(
                 "Click any expiry pill or row (Enter/Space) to expand  ·  "
                 "[+] Expand All  [-] Collapse All  [n] One Only",
-                style="#94a3b8",
+                style=p.muted,
             )
             self.query_one("#chain-stats-bar", Static).update(stats)
             return
 
         exp_tag = f"{chain.expiration.strftime('%m/%d')} ({chain.dte}D)"
-        stats.append(f"[{exp_tag}] ", style="bold #a855f7")
+        stats.append(f"[{exp_tag}] ", style=f"bold {p.put}")
         if chain.expected_move is not None and chain.expected_move_pct is not None:
-            stats.append("ExpMove ", style="#94a3b8")
+            stats.append("ExpMove ", style=p.muted)
             stats.append(
                 f"±${chain.expected_move:.2f}(±{chain.expected_move_pct:.1f}%)  ",
-                style="bold #f59e0b",
+                style=f"bold {p.accent}",
             )
         if chain.max_pain is not None:
             mp = chain.max_pain
             mp_s = f"{mp:.0f}" if mp.is_integer() else f"{mp:.1f}"
-            stats.append("MaxPain ", style="#94a3b8")
-            stats.append(f"${mp_s}  ", style="bold #facc15")
+            stats.append("MaxPain ", style=p.muted)
+            stats.append(f"${mp_s}  ", style=f"bold {p.ink}")
         if chain.atm_iv is not None:
-            stats.append("IV ", style="#94a3b8")
-            stats.append(f"{chain.atm_iv * 100:.1f}%  ", style="bold #e2e8f0")
+            stats.append("IV ", style=p.muted)
+            stats.append(f"{chain.atm_iv * 100:.1f}%  ", style=f"bold {p.text}")
         if chain.call_wall_strike is not None:
             cw_s = (
                 f"{chain.call_wall_strike:.0f}"
                 if chain.call_wall_strike.is_integer()
                 else f"{chain.call_wall_strike:.1f}"
             )
-            stats.append("CW ", style="#94a3b8")
-            stats.append(f"{cw_s}C({format_count(chain.call_wall_oi)}) ", style="bold #22c55e")
+            stats.append("CW ", style=p.muted)
+            stats.append(f"{cw_s}C({format_count(chain.call_wall_oi)}) ", style=f"bold {p.up}")
         if chain.put_wall_strike is not None:
             pw_s = (
                 f"{chain.put_wall_strike:.0f}"
                 if chain.put_wall_strike.is_integer()
                 else f"{chain.put_wall_strike:.1f}"
             )
-            stats.append("PW ", style="#94a3b8")
-            stats.append(f"{pw_s}P({format_count(chain.put_wall_oi)})  ", style="bold #f43f5e")
+            stats.append("PW ", style=p.muted)
+            stats.append(f"{pw_s}P({format_count(chain.put_wall_oi)})  ", style=f"bold {p.down}")
 
         pc_v = f"{chain.pc_vol_ratio:.2f}" if chain.pc_vol_ratio is not None else "-"
         pc_oi = f"{chain.pc_oi_ratio:.2f}" if chain.pc_oi_ratio is not None else "-"
-        stats.append("Vol ", style="#64748b")
-        stats.append(f"C:{format_count(chain.total_call_vol)} ", style="#38bdf8")
-        stats.append(f"P:{format_count(chain.total_put_vol)} ", style="#e879f9")
-        stats.append(f"({pc_v}) ", style="#94a3b8")
-        stats.append("OI ", style="#64748b")
-        stats.append(f"C:{format_count(chain.total_call_oi)} ", style="#38bdf8")
-        stats.append(f"P:{format_count(chain.total_put_oi)} ", style="#e879f9")
-        stats.append(f"({pc_oi})", style="#94a3b8")
+        # At smaller widths keep both ratios rather than clipping the second one.
+        available = self.query_one("#chain-stats-bar", Static).content_size.width
+        if available and len(stats) + 59 > available:
+            stats.append(f"P/C  Vol {pc_v}  OI {pc_oi}", style=p.text)
+            self.query_one("#chain-stats-bar", Static).update(stats)
+            return
+        stats.append("Vol ", style=p.dim)
+        stats.append(f"C:{format_count(chain.total_call_vol)} ", style=p.accent)
+        stats.append(f"P:{format_count(chain.total_put_vol)} ", style=p.put)
+        stats.append(f"({pc_v}) ", style=p.muted)
+        stats.append("OI ", style=p.dim)
+        stats.append(f"C:{format_count(chain.total_call_oi)} ", style=p.accent)
+        stats.append(f"P:{format_count(chain.total_put_oi)} ", style=p.put)
+        stats.append(f"({pc_oi})", style=p.muted)
         self.query_one("#chain-stats-bar", Static).update(stats)
 
     def _render_chain_pane(
@@ -1746,6 +1957,7 @@ class TapeWatchApp(App[None]):
         center_atm: bool = False,
         focus_row_key: str | None = None,
     ) -> None:
+        p = palette()
         if not self.chain_symbol or not self.chain_expirations:
             return
 
@@ -1770,32 +1982,31 @@ class TapeWatchApp(App[None]):
 
         # 1. Top Chain Header
         hdr = Text()
-        hdr.append("OPTIONS CHAIN  ", style="bold #38bdf8")
+        hdr.append("OPTIONS CHAIN  ", style=f"bold {p.accent}")
         sym_txt = (
             f"{self.chain_symbol}* ({source_sym})"
             if self.chain_symbol != source_sym
             else self.chain_symbol
         )
-        hdr.append(f"{sym_txt} ", style="bold #f8fafc")
+        hdr.append(f"{sym_txt} ", style=f"bold {p.ink}")
         if spot > 0:
-            hdr.append(f"${spot:,.2f} ", style="bold #e2e8f0")
-            hdr.append(f"({spot_pct:+.2f}%)  ", style="#22c55e" if spot_pct >= 0 else "#ef4444")
-        hdr.append("Open: ", style="#94a3b8")
+            hdr.append(f"${spot:,.2f} ", style=f"bold {p.text}")
+            hdr.append(f"({spot_pct:+.2f}%)  ", style=p.up if spot_pct >= 0 else p.down)
+        hdr.append("Open: ", style=p.muted)
         if n_open == n_total and n_total > 0:
-            hdr.append(f"ALL ({n_open}/{n_total}) ", style="bold #22c55e")
+            hdr.append(f"ALL ({n_open}/{n_total}) ", style=f"bold {p.up}")
         elif n_open == 1:
             only_exp = next(e for e in self.chain_expirations if e in self.chain_expanded)
-            hdr.append(f"1/{n_total} ({only_exp.strftime('%m/%d')}) ", style="bold #a855f7")
+            hdr.append(f"1/{n_total} ({only_exp.strftime('%m/%d')}) ", style=f"bold {p.put}")
         elif n_open == 0:
-            hdr.append(f"0/{n_total} (collapsed) ", style="bold #f59e0b")
+            hdr.append(f"0/{n_total} (collapsed) ", style=f"bold {p.accent}")
         else:
-            hdr.append(f"{n_open}/{n_total} exps ", style="bold #a855f7")
+            hdr.append(f"{n_open}/{n_total} exps ", style=f"bold {p.put}")
         if self.chain_loading_exps:
-            hdr.append(f"⟳{len(self.chain_loading_exps)} ", style="bold #f59e0b")
-        hdr.append(
-            f"[Enter/Space] Fold  [+/-] All/None  [n] Solo  [m] {win_lbl}  [s/o] C/P  [c] Tapes",
-            style="#64748b",
-        )
+            hdr.append(f"⟳{len(self.chain_loading_exps)} ", style=f"bold {p.accent}")
+        hdr.append(f"  Strikes {win_lbl}   ", style=p.muted)
+        hdr.append("Vol / OI heat  ", style=p.text)
+        hdr.append("low ░▒▓ high   * max pain", style=p.muted)
         self.query_one("#chain-header", Static).update(hdr)
 
         # 2. Focused expiration stats strip
@@ -1833,230 +2044,62 @@ class TapeWatchApp(App[None]):
             scope_lbl = f"{n_open} exps"
 
         c_hdr = Text()
-        c_hdr.append("CALLS ", style="bold #38bdf8")
-        c_hdr.append(f"[{self.chain_symbol} · {scope_lbl}]  ", style="#94a3b8")
+        c_hdr.append("CALLS ", style=f"bold {p.accent}")
+        c_hdr.append(f"[{self.chain_symbol} · {scope_lbl}]  ", style=p.muted)
         if open_loaded:
-            c_hdr.append(f"@Ask {format_count(tot_c_ask)} ", style="bold #22c55e")
-            c_hdr.append("vs ", style="#64748b")
-            c_hdr.append(f"@Bid {format_count(tot_c_bid)} ", style="bold #ef4444")
-            c_hdr.append(f"· Prem {format_dollars(tot_c_prem)}", style="#94a3b8")
+            c_hdr.append(f"@Ask {format_count(tot_c_ask)} ", style=f"bold {p.up}")
+            c_hdr.append("vs ", style=p.dim)
+            c_hdr.append(f"@Bid {format_count(tot_c_bid)} ", style=f"bold {p.down}")
+            c_hdr.append(f"· Prem {format_dollars(tot_c_prem)}", style=p.muted)
         else:
-            c_hdr.append("Click any expiry pill or row to expand", style="#64748b")
+            c_hdr.append("Click any expiry pill or row to expand", style=p.dim)
         self.query_one("#chain-calls-header", Static).update(c_hdr)
 
         p_hdr = Text()
-        p_hdr.append("PUTS ", style="bold #e879f9")
-        p_hdr.append(f"[{self.chain_symbol} · {scope_lbl}]  ", style="#94a3b8")
+        p_hdr.append("PUTS ", style=f"bold {p.put}")
+        p_hdr.append(f"[{self.chain_symbol} · {scope_lbl}]  ", style=p.muted)
         if open_loaded:
-            p_hdr.append(f"@Ask {format_count(tot_p_ask)} ", style="bold #ef4444")
-            p_hdr.append("vs ", style="#64748b")
-            p_hdr.append(f"@Bid {format_count(tot_p_bid)} ", style="bold #22c55e")
-            p_hdr.append(f"· Prem {format_dollars(tot_p_prem)}", style="#94a3b8")
+            p_hdr.append(f"@Ask {format_count(tot_p_ask)} ", style=f"bold {p.down}")
+            p_hdr.append("vs ", style=p.dim)
+            p_hdr.append(f"@Bid {format_count(tot_p_bid)} ", style=f"bold {p.up}")
+            p_hdr.append(f"· Prem {format_dollars(tot_p_prem)}", style=p.muted)
         else:
-            p_hdr.append("Click any expiry pill or row to expand", style="#64748b")
+            p_hdr.append("Click any expiry pill or row to expand", style=p.dim)
         self.query_one("#chain-puts-header", Static).update(p_hdr)
 
-        # 4. Build synchronized accordion rows for BOTH Calls & Puts tables
-        calls_tbl = self.query_one("#chain-calls-table", DataTable)
-        puts_tbl = self.query_one("#chain-puts-table", DataTable)
-        prev_y = calls_tbl.scroll_target_y
-        prev_order = list(self._chain_row_order)
-        sel_c_key = (
-            prev_order[calls_tbl.cursor_row]
-            if (0 <= calls_tbl.cursor_row < len(prev_order))
-            else None
-        )
-        sel_p_key = (
-            prev_order[puts_tbl.cursor_row]
-            if (0 <= puts_tbl.cursor_row < len(prev_order))
+        # All three tables share the same keys, fixed row height and scroll offset.
+        calls_tbl = self.query_one("#chain-calls-table", ChainDataTable)
+        puts_tbl = self.query_one("#chain-puts-table", ChainDataTable)
+        strikes = self.query_one("#chain-strike-table", ChainDataTable)
+        tables = (calls_tbl, strikes, puts_tbl)
+        active = self._active_chain_table()
+        prev_y = active.scroll_target_y
+        selected = (
+            self._chain_row_order[active.cursor_row]
+            if active.cursor_row < len(self._chain_row_order)
             else None
         )
         today_et = resolve_trading_day()
-
-        def _fmt_px(v: float | None) -> str:
-            if v is None or v <= 0:
-                return "-"
-            return f"{v:.2f}" if v < 100 else f"{v:.1f}"
-
-        def _fmt_cnt(v: int) -> str:
-            if v >= 1_000_000:
-                return f"{v / 1_000_000:.1f}M"
-            if v >= 10_000:
-                return f"{v / 1_000:.0f}K"
-            if v >= 1_000:
-                return f"{v / 1_000:.1f}K"
-            return str(v)
-
-        def _fmt_prem(v: float) -> str:
-            av = abs(v)
-            if av >= 1_000_000_000:
-                return f"${v / 1_000_000_000:.1f}B"
-            if av >= 10_000_000:
-                return f"${v / 1_000_000:.0f}M"
-            if av >= 1_000_000:
-                return f"${v / 1_000_000:.1f}M"
-            if av >= 10_000:
-                return f"${v / 1_000:.0f}K"
-            if av >= 1_000:
-                return f"${v / 1_000:.1f}K"
-            return f"${v:.0f}"
-
-        def _fmt_iv(v: float | None) -> str:
-            if v is None or v <= 0.001 or v > 10.0:
-                return "-"
-            return f"{v * 100:.0f}%"
-
-        def _fmt_delta(v: float | None) -> str:
-            if v is None:
-                return "-"
-            return f"{v:+.2f}".replace("+0.", ".").replace("-0.", "-.")
-
-        def _exp_banner_cells(exp_d: date, *, is_call: bool) -> tuple[Text, ...]:
-            is_open = exp_d in self.chain_expanded
-            is_load = exp_d in self.chain_loading_exps
-            dte = max(0, (exp_d - today_et).days)
-            bg = " on #1c2742" if is_open else " on #131b2c"
-            icon = "⟳" if is_load else ("▼" if is_open else "▸")
-            exp_st = (
-                "bold #f59e0b"
-                if is_load
-                else ("bold #c084fc" if is_open else "bold #94a3b8")
-            ) + bg
-            yr_str = f"'{exp_d.strftime('%y')}"
-            ch = self.chain_snapshots.get(exp_d)
-
-            if ch is None:
-                dim = "#64748b" + bg
-                status_txt = "LOAD" if is_load else "···"
-                status_st = ("bold #f59e0b" if is_load else "#475569") + bg
-                return (
-                    Text(f"{icon}{exp_d.strftime('%m/%d')}", style=exp_st),
-                    Text(f"{dte}D", style="#cbd5e1" + bg),
-                    Text(yr_str, style=dim),
-                    Text(status_txt, style=status_st),
-                    Text("-", style=dim),
-                    Text("-", style=dim),
-                    Text("-", style=dim),
-                    Text("-", style=dim),
-                    Text("-", style=dim),
-                    Text("-", style=dim),
-                    Text(yr_str, style=dim),
-                )
-
-            ca, cb, pa, pb = per_exp_ab[exp_d]
-            em_txt = (
-                f"±{ch.expected_move_pct:.1f}%"
-                if ch.expected_move_pct is not None
-                else yr_str
-            )
-            if ch.max_pain is not None:
-                mp = ch.max_pain
-                mp_txt = f"{mp:.0f}*" if mp.is_integer() else f"{mp:.1f}*"
-            else:
-                mp_txt = "-"
-            iv_txt = _fmt_iv(ch.atm_iv)
-
-            if is_call:
-                b_cnt, a_cnt = cb, ca
-                vol_t, oi_t, prem_t = ch.total_call_vol, ch.total_call_oi, ch.total_call_prem
-                b_st = ("bold #f87171" if b_cnt > 0 else "#64748b") + bg
-                a_st = ("bold #4ade80" if a_cnt > 0 else "#64748b") + bg
-                hdr_accent = "bold #38bdf8" + bg
-            else:
-                b_cnt, a_cnt = pb, pa
-                vol_t, oi_t, prem_t = ch.total_put_vol, ch.total_put_oi, ch.total_put_prem
-                b_st = ("bold #4ade80" if b_cnt > 0 else "#64748b") + bg
-                a_st = ("bold #f87171" if a_cnt > 0 else "#64748b") + bg
-                hdr_accent = "bold #e879f9" + bg
-
-            return (
-                Text(f"{icon}{exp_d.strftime('%m/%d')}", style=exp_st),
-                Text(f"{dte}D", style="bold #e2e8f0" + bg),
-                Text(em_txt, style="bold #f59e0b" + bg),
-                Text(mp_txt, style="bold #facc15" + bg),
-                Text(_fmt_cnt(b_cnt) if b_cnt > 0 else "-", style=b_st),
-                Text(_fmt_cnt(a_cnt) if a_cnt > 0 else "-", style=a_st),
-                Text(_fmt_cnt(vol_t), style=hdr_accent),
-                Text(_fmt_cnt(oi_t), style="#cbd5e1" + bg),
-                Text(_fmt_prem(prem_t) if prem_t > 0 else "-", style="bold #e2e8f0" + bg),
-                Text(iv_txt, style="#cbd5e1" + bg),
-                Text(yr_str, style="#94a3b8" + bg),
-            )
-
-        def _pane_row_cells(
-            strike: float,
-            leg: OptionChainLeg | None,
-            *,
-            is_call: bool,
-            is_atm: bool,
-            is_mp: bool,
-            is_wall: bool,
-        ) -> tuple[Text, ...]:
-            st_num = f"{strike:.0f}" if strike.is_integer() else f"{strike:.1f}"
-            if is_atm:
-                st_cell = Text(f"►{st_num}◄", style="bold #090d14 on #38bdf8")
-            elif is_mp:
-                st_cell = Text(f"{st_num}*", style="bold #facc15")
-            else:
-                st_cell = Text(st_num, style="bold #f8fafc")
-
-            if leg is None:
-                dash = Text("-", style="#334155")
-                return (st_cell, dash, dash, dash, dash, dash, dash, dash, dash, dash, dash)
-
-            bg = (
-                " on #102030"
-                if (is_call and leg.in_the_money)
-                else (" on #221226" if (not is_call and leg.in_the_money) else "")
-            )
-            ask_v, bid_v = self._leg_ask_bid_volumes(leg)
-
-            if is_call:
-                bid_st = ("bold #ef4444" if bid_v > ask_v and bid_v > 0 else "#f87171") + bg
-                ask_st = ("bold #22c55e" if ask_v >= bid_v and ask_v > 0 else "#4ade80") + bg
-            else:
-                bid_st = ("bold #22c55e" if bid_v > ask_v and bid_v > 0 else "#4ade80") + bg
-                ask_st = ("bold #ef4444" if ask_v >= bid_v and ask_v > 0 else "#f87171") + bg
-
-            oi_st = (
-                ("bold #22c55e" if is_call else "bold #f43f5e") if is_wall else "#94a3b8"
-            ) + bg
-            vol_st = ("bold #f59e0b" if leg.is_unusual else "#cbd5e1") + bg
-            prem_st = ("bold #f59e0b" if leg.day_premium >= 250_000 else "#94a3b8") + bg
-            iv_st = "#94a3b8" + bg
-            delta_st = ("#38bdf8" if is_call else "#e879f9") + bg
-            ba_st = "#cbd5e1" + bg
-            last_st = ("bold #f8fafc" if leg.volume > 0 else "#94a3b8") + bg
-
-            return (
-                st_cell,
-                Text(_fmt_px(leg.last), style=last_st),
-                Text(_fmt_px(leg.bid), style=ba_st),
-                Text(_fmt_px(leg.ask), style=ba_st),
-                Text(
-                    _fmt_cnt(bid_v) if bid_v > 0 else "-",
-                    style=bid_st if bid_v > 0 else "#475569" + bg,
-                ),
-                Text(
-                    _fmt_cnt(ask_v) if ask_v > 0 else "-",
-                    style=ask_st if ask_v > 0 else "#475569" + bg,
-                ),
-                Text(_fmt_cnt(leg.volume), style=vol_st),
-                Text(_fmt_cnt(leg.open_interest), style=oi_st),
-                Text(_fmt_prem(leg.day_premium) if leg.volume > 0 else "-", style=prem_st),
-                Text(_fmt_iv(leg.implied_volatility), style=iv_st),
-                Text(_fmt_delta(leg.delta), style=delta_st),
-            )
-
+        self._chain_width = self.query_one(ChainSplit).size.width or self.size.width
+        # The strike gutter takes ten cells and the puts scrollbar takes one.
+        width = (self._chain_width - 11) // (2 if self.chain_zoom == "split" else 1)
+        put_cols = leg_columns(width)
+        call_cols = dict(reversed(put_cols.items()))
+        self.query_one("#chain-strike-header", Static).update("EXPIRY")
         atm_index_by_exp: dict[date, tuple[int, OptionChainSnapshot, OptionChainRow]] = {}
         banner_index_by_exp: dict[date, int] = {}
 
         with (
             calls_tbl.prevent(DataTable.RowHighlighted),
             puts_tbl.prevent(DataTable.RowHighlighted),
+            strikes.prevent(DataTable.RowHighlighted),
         ):
-            calls_tbl.clear(columns=False)
-            puts_tbl.clear(columns=False)
+            for tbl in tables:
+                tbl.clear(columns=True)
+            strikes.add_column(Text("Strike", justify="center"), width=10, key="Strike")
+            for tbl, columns in ((calls_tbl, call_cols), (puts_tbl, put_cols)):
+                for label, col_width in columns.items():
+                    tbl.add_column(Text(label.rjust(col_width - 1)), width=col_width, key=label)
             self._chain_row_meta.clear()
             self._chain_row_order.clear()
 
@@ -2066,8 +2109,30 @@ class TapeWatchApp(App[None]):
                 banner_index_by_exp[exp_d] = banner_idx
                 self._chain_row_meta[ekey] = ("exp", exp_d, None)
                 self._chain_row_order.append(ekey)
-                calls_tbl.add_row(*_exp_banner_cells(exp_d, is_call=True), key=ekey)
-                puts_tbl.add_row(*_exp_banner_cells(exp_d, is_call=False), key=ekey)
+                expanded = exp_d in self.chain_expanded
+                loading = exp_d in self.chain_loading_exps
+                icon = "⟳" if loading else "▼" if expanded else "▸"
+                banner = f"{icon} {exp_d:%m/%d/%y}"
+                strikes.add_row(
+                    Text(banner, style=f"bold {p.accent}" if expanded else p.muted), key=ekey
+                )
+                ca, cb, pa, pb = per_exp_ab.get(exp_d, (0, 0, 0, 0))
+                for tbl, columns, is_call, ab in (
+                    (calls_tbl, call_cols, True, (ca, cb)),
+                    (puts_tbl, put_cols, False, (pa, pb)),
+                ):
+                    tbl.add_row(
+                        *banner_cells(
+                            columns,
+                            self.chain_snapshots.get(exp_d),
+                            is_call=is_call,
+                            ask_bid=ab,
+                            dte=max(0, (exp_d - today_et).days),
+                            expanded=expanded,
+                            loading=loading,
+                        ),
+                        key=ekey,
+                    )
 
                 if exp_d not in self.chain_expanded:
                     continue
@@ -2093,6 +2158,7 @@ class TapeWatchApp(App[None]):
                 else:
                     visible_rows = all_rows
 
+                limits = heat_limits(exp_ch)
                 for r in visible_rows:
                     rkey = f"strike:{exp_d.isoformat()}:{r.strike:.4f}"
                     row_pos = len(self._chain_row_order)
@@ -2110,81 +2176,47 @@ class TapeWatchApp(App[None]):
                         exp_ch.put_wall_strike is not None
                         and abs(r.strike - exp_ch.put_wall_strike) < 1e-6
                     )
-                    calls_tbl.add_row(
-                        *_pane_row_cells(
-                            r.strike,
-                            r.call,
-                            is_call=True,
-                            is_atm=is_atm,
-                            is_mp=is_mp,
-                            is_wall=is_cw,
-                        ),
-                        key=rkey,
-                    )
-                    puts_tbl.add_row(
-                        *_pane_row_cells(
-                            r.strike,
-                            r.put,
-                            is_call=False,
-                            is_atm=is_atm,
-                            is_mp=is_mp,
-                            is_wall=is_pw,
-                        ),
-                        key=rkey,
-                    )
+                    strikes.add_row(strike_cell(r.strike, atm=is_atm, max_pain=is_mp), key=rkey)
+                    for tbl, columns, leg, wall in (
+                        (calls_tbl, call_cols, r.call, is_cw),
+                        (puts_tbl, put_cols, r.put, is_pw),
+                    ):
+                        tbl.add_row(
+                            *leg_cells(
+                                columns,
+                                leg,
+                                ask_bid=self._leg_ask_bid_volumes(leg),
+                                wall=wall,
+                                limits=limits,
+                            ),
+                            key=rkey,
+                        )
 
             new_order = self._chain_row_order
             key_to_idx = {k: i for i, k in enumerate(new_order)}
             target_focus_exp = focus_exp or self.chain_active_exp
 
+            view_h = max(2, (active.size.height or 24) - 1)
+            target_y = int(prev_y)
             if focus_row_key is not None and focus_row_key in key_to_idx:
-                r_idx = key_to_idx[focus_row_key]
-                for tbl in (calls_tbl, puts_tbl):
-                    tbl.move_cursor(row=r_idx, animate=False, scroll=False)
-                # Keep the banner visible without jumping if already on screen
-                view_h = max(8, (calls_tbl.size.height or 24) - 2)
-                if r_idx < prev_y or r_idx >= prev_y + view_h - 1:
-                    target_y = max(0, r_idx - 2)
-                else:
-                    target_y = int(prev_y)
-                self._syncing_chain_scroll = True
-                for tbl in (calls_tbl, puts_tbl):
-                    tbl.call_after_refresh(
-                        tbl.scroll_to, y=target_y, animate=False, force=True, immediate=True
-                    )
-                self._syncing_chain_scroll = False
+                position = key_to_idx[focus_row_key]
+                if position < prev_y or position >= prev_y + view_h:
+                    target_y = max(0, position - 2)
             elif center_atm and target_focus_exp in atm_index_by_exp:
-                atm_pos, atm_ch, atm_row = atm_index_by_exp[target_focus_exp]
-                half_h = max(6, (calls_tbl.size.height or 24) // 2 - 2)
-                target_y = max(0, atm_pos - half_h)
-                self._syncing_chain_scroll = True
-                for tbl in (calls_tbl, puts_tbl):
-                    tbl.move_cursor(row=atm_pos, animate=False, scroll=False)
-                    tbl.call_after_refresh(
-                        tbl.scroll_to, y=target_y, animate=False, force=True, immediate=True
-                    )
-                self._syncing_chain_scroll = False
+                position, atm_ch, atm_row = atm_index_by_exp[target_focus_exp]
+                target_y = max(0, position - view_h // 2)
                 self._show_chain_row_in_inspector(atm_ch, atm_row)
             elif focus_exp is not None and focus_exp in banner_index_by_exp:
-                b_idx = banner_index_by_exp[focus_exp]
-                target_y = max(0, b_idx - 1)
-                self._syncing_chain_scroll = True
-                for tbl in (calls_tbl, puts_tbl):
-                    tbl.move_cursor(row=b_idx, animate=False, scroll=False)
-                    tbl.call_after_refresh(
-                        tbl.scroll_to, y=target_y, animate=False, force=True, immediate=True
-                    )
-                self._syncing_chain_scroll = False
+                position = banner_index_by_exp[focus_exp]
+                target_y = max(0, position - 1)
                 self._show_chain_expiry_in_inspector(focus_exp)
             else:
-                self._syncing_chain_scroll = True
-                if sel_c_key and sel_c_key in key_to_idx:
-                    calls_tbl.move_cursor(row=key_to_idx[sel_c_key], animate=False, scroll=False)
-                if sel_p_key and sel_p_key in key_to_idx:
-                    puts_tbl.move_cursor(row=key_to_idx[sel_p_key], animate=False, scroll=False)
-                for tbl in (calls_tbl, puts_tbl):
-                    tbl.scroll_to(y=prev_y, animate=False, force=True, immediate=True)
-                self._syncing_chain_scroll = False
+                position = key_to_idx.get(selected or "", 0)
+            for tbl in tables:
+                tbl.move_cursor(row=position, animate=False, scroll=False)
+                tbl.call_after_refresh(
+                    tbl.scroll_to, y=target_y, animate=False, force=True, immediate=True
+                )
 
     # ---- Events & Actions ----
 
@@ -2220,30 +2252,30 @@ class TapeWatchApp(App[None]):
             self.action_add_ticker()
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        if event.data_table.id not in ("chain-calls-table", "chain-puts-table"):
+        if isinstance(event.data_table, TapeDataTable):
+            self._inspect_tape(event.data_table, str(event.row_key.value))
+            return
+        if not isinstance(event.data_table, ChainDataTable):
             return
         row_key = str(event.row_key.value) if event.row_key else ""
         meta = self._chain_row_meta.get(row_key)
         if meta is not None and meta[0] == "exp":
             self._toggle_chain_expiry(meta[1], anchor_banner=True)
+        elif meta and meta[2] and self.chain_symbol:
+            row = meta[2]
+            puts = event.data_table.id == "chain-puts-table" or self.chain_zoom == "puts"
+            legs = (row.put, row.call) if puts else (row.call, row.put)
+            contracts = [leg.contract_symbol for leg in legs if leg]
+            if contracts:
+                self.push_screen(ContractScreen(self.chain_symbol, contracts))
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         row_key = str(event.row_key.value) if event.row_key else ""
-        insp = self.query_one("#inspector", SentimentInspector)
-        if (
-            event.data_table.id in ("chain-calls-table", "chain-puts-table")
-            and row_key in self._chain_row_meta
-        ):
-            # Mirror cursor row horizontally onto the sibling Call/Put pane
-            other_id = (
-                "#chain-puts-table"
-                if event.data_table.id == "chain-calls-table"
-                else "#chain-calls-table"
-            )
-            other_tbl = self.query_one(other_id, DataTable)
-            if 0 <= event.cursor_row < other_tbl.row_count:
-                with other_tbl.prevent(DataTable.RowHighlighted):
-                    other_tbl.move_cursor(row=event.cursor_row, animate=False, scroll=False)
+        if isinstance(event.data_table, ChainDataTable) and row_key in self._chain_row_meta:
+            for other_tbl in self.query(ChainDataTable):
+                if other_tbl is not event.data_table and event.cursor_row < other_tbl.row_count:
+                    with other_tbl.prevent(DataTable.RowHighlighted):
+                        other_tbl.move_cursor(row=event.cursor_row, animate=False, scroll=False)
 
             kind, exp, row = self._chain_row_meta[row_key]
             if self.chain_active_exp != exp:
@@ -2254,14 +2286,15 @@ class TapeWatchApp(App[None]):
                 self._show_chain_row_in_inspector(self.chain_snapshots[exp], row)
             else:
                 self._show_chain_expiry_in_inspector(exp)
-        elif event.data_table.id == "shares-table" and row_key in self._visible_shares:
-            self._inspected_item = ("share", row_key)
-            sh_pr = self._visible_shares[row_key]
-            insp.show_share_print(sh_pr, self.snapshots.get(sh_pr.symbol))
-        elif event.data_table.id == "options-table" and row_key in self._visible_options:
-            self._inspected_item = ("option", row_key)
-            op_pr = self._visible_options[row_key]
-            insp.show_option_print(op_pr, self.snapshots.get(op_pr.symbol))
+        elif isinstance(event.data_table, TapeDataTable):
+            self._inspect_tape(event.data_table, row_key)
+
+    def _inspect_tape(self, table: TapeDataTable, key: str) -> None:
+        if table.id == "shares-table" and key in self._visible_shares:
+            self._inspected_item = ("share", key)
+        elif table.id == "options-table" and key in self._visible_options:
+            self._inspected_item = ("option", key)
+        self._render_inspector()
 
     def action_add_ticker(self) -> None:
         async def _after_add(symbols: list[str] | None) -> None:
@@ -2292,8 +2325,8 @@ class TapeWatchApp(App[None]):
                 self.snapshots[k] = v
             sh = await self.provider.fetch_initial_shares(symbols, self.snapshots)
             op = await self.provider.fetch_options_tape(symbols, self.snapshots, initial=True)
-            self._ingest_shares(sh, persist=True)
-            self._ingest_options(op, persist=True)
+            self._ingest_shares(sh, persist=True, scan=False)
+            await self._capture_options(op, initial=True)
             self._recompute_flow_metrics()
             self._render_all()
         except Exception as exc:
@@ -2321,6 +2354,7 @@ class TapeWatchApp(App[None]):
         if self.active_ticker == symbol:
             self.active_ticker = None
         self.snapshots.pop(symbol, None)
+        self.alerts.forget(symbol)
         for old_sh in self._shares_by_sym.pop(symbol, ()):
             self._share_ids.discard(old_sh.id)
         for old_op in self._options_by_sym.pop(symbol, ()):
@@ -2332,6 +2366,92 @@ class TapeWatchApp(App[None]):
         self._render_all(reset_scroll=True)
         self.notify(f"Removed {symbol} from watchlist.", severity="information")
         return True
+
+    @property
+    def scanner_scope(self) -> list[str]:
+        symbol = self.chain_symbol if self.chain_mode else self.active_ticker
+        return [symbol] if symbol else list(self.tickers)
+
+    @property
+    def scanner_symbol(self) -> str | None:
+        return self.chain_symbol if self.chain_mode else self._resolve_chain_symbol()
+
+    def recent_activity(self, symbols: list[str]) -> tuple[list[SharePrint], list[OptionPrint]]:
+        shares = [p for s in symbols for p in self._shares_by_sym.get(s, ())]
+        options = [p for s in symbols for p in self._options_by_sym.get(s, ())]
+        shares.extend(
+            p for p in self._paused_shares + self._pending_db_shares if p.symbol in symbols
+        )
+        options.extend(
+            p for p in self._paused_options + self._pending_db_options if p.symbol in symbols
+        )
+        return shares, options
+
+    async def recorded_activity(
+        self,
+        symbols: list[str],
+        day: date | None = None,
+        *,
+        contract: str | None = None,
+        options_only: bool = False,
+    ) -> tuple[list[SharePrint], list[OptionPrint]]:
+        # Wait for an in-flight flush, then include unflushed rows without mutating the writer.
+        async with self._db_flush_lock:
+            memory_sh, memory_op = self.recent_activity(symbols)
+
+        def load() -> tuple[list[SharePrint], list[OptionPrint]]:
+            shares, options = self.storage.recording(
+                symbols, day, contract=contract, options_only=options_only
+            )
+            if not contract and not options_only:
+                shares.extend(p for p in memory_sh if p.timestamp.astimezone(ET).date() == day)
+            options.extend(
+                op
+                for op in memory_op
+                if (not contract or op.contract_symbol == contract)
+                and (not day or op.timestamp.astimezone(ET).date() == day)
+            )
+            return list({s.id: s for s in shares}.values()), list(
+                {o.id: o for o in options}.values()
+            )
+
+        return await asyncio.to_thread(load)
+
+    def action_hot_contracts(self) -> None:
+        self.push_screen(HotScreen())
+
+    def action_smart_alerts(self) -> None:
+        self.push_screen(AlertsScreen())
+
+    def action_gamma(self) -> None:
+        if symbol := self.scanner_symbol:
+            self.push_screen(GammaScreen(symbol))
+        else:
+            self.notify("Add a ticker to load gamma exposure.")
+
+    def action_flow_chart(self) -> None:
+        if symbol := self.scanner_symbol:
+            self.push_screen(FlowScreen(symbol))
+        else:
+            self.notify("Add a ticker to chart flow.")
+
+    def action_strike_heatmap(self) -> None:
+        if symbol := self.scanner_symbol:
+            self.push_screen(HeatmapScreen(symbol))
+        else:
+            self.notify("Add a ticker to view premium by strike.")
+
+    def action_replay(self) -> None:
+        self.push_screen(ReplayScreen())
+
+    def action_custom_filters(self) -> None:
+        def apply(selection: tuple[OptionFilters, SentimentFilter] | None) -> None:
+            if selection is not None:
+                self.option_filters, self.sentiment_filter = selection
+                self._inspected_item = None
+                self._render_all(reset_scroll=True)
+
+        self.push_screen(FiltersModal(self.option_filters, self.sentiment_filter), apply)
 
     def action_cycle_filter(self) -> None:
         idx = FILTER_ORDER.index(self.sentiment_filter)
@@ -2350,6 +2470,7 @@ class TapeWatchApp(App[None]):
 
     def action_toggle_pause(self) -> None:
         self.paused = not self.paused
+        self._set_footer()
         if not self.paused:
             queued_sh, self._paused_shares = self._paused_shares, []
             queued_op, self._paused_options = self._paused_options, []
@@ -2387,7 +2508,6 @@ class TapeWatchApp(App[None]):
         self.chain_mode = True
         self.chain_zoom = "split"
         self._apply_chain_visibility()
-        self.query_one("#chain-calls-table", DataTable).focus()
         if same_symbol:
             self._render_chain_pane()
             asyncio.create_task(self._refresh_open_chain_expirations(force=False))
@@ -2528,6 +2648,7 @@ class TapeWatchApp(App[None]):
         if self.chain_mode:
             self.chain_zoom = "split" if self.chain_zoom == "calls" else "calls"
             self._apply_chain_zoom()
+            self._render_chain_pane()
             return
         self.zoom_mode = "split" if self.zoom_mode == "shares" else "shares"
         self._apply_zoom()
@@ -2536,6 +2657,7 @@ class TapeWatchApp(App[None]):
         if self.chain_mode:
             self.chain_zoom = "split" if self.chain_zoom == "puts" else "puts"
             self._apply_chain_zoom()
+            self._render_chain_pane()
             return
         self.zoom_mode = "split" if self.zoom_mode == "options" else "options"
         self._apply_zoom()
@@ -2545,6 +2667,13 @@ class TapeWatchApp(App[None]):
         op = self.query_one("#options-pane", Vertical)
         sh.set_class(self.zoom_mode == "options", "hidden")
         op.set_class(self.zoom_mode == "shares", "hidden")
+        target = "option" if self.zoom_mode == "options" else "share"
+        if self.zoom_mode == "split" and self._inspected_item:
+            target = self._inspected_item[0]
+        self.query_one(f"#{target}s-table", TapeDataTable).focus()
+        if self.zoom_mode != "split" and self._inspected_item and self._inspected_item[0] != target:
+            self._inspected_item = None
+            self._render_inspector()
 
     def action_focus_all(self) -> None:
         self.active_ticker = None
@@ -2599,14 +2728,12 @@ class TapeWatchApp(App[None]):
     def action_scroll_top(self) -> None:
         """Jump tapes back to row 0 (or scroll Options Chain to first expiration)."""
         if self.chain_mode:
-            for tbl in (
-                self.query_one("#chain-calls-table", DataTable),
-                self.query_one("#chain-puts-table", DataTable),
-            ):
+            for tbl in self.query(ChainDataTable):
                 if tbl.row_count > 0:
                     tbl.move_cursor(row=0, animate=False, scroll=False)
                     tbl.scroll_to(y=0, animate=False, force=True, immediate=True)
             return
+        self._inspected_item = None
         self._shares_scroll_held = False
         self._options_scroll_held = False
         self._shares_display_limit = TABLE_INITIAL_ROWS
@@ -2616,10 +2743,7 @@ class TapeWatchApp(App[None]):
     def action_scroll_oldest(self) -> None:
         """Load full trading day history into tapes (or jump to bottom of Options Chain)."""
         if self.chain_mode:
-            for tbl in (
-                self.query_one("#chain-calls-table", DataTable),
-                self.query_one("#chain-puts-table", DataTable),
-            ):
+            for tbl in self.query(ChainDataTable):
                 if tbl.row_count > 0:
                     tbl.move_cursor(row=tbl.row_count - 1, animate=False, scroll=False)
                     tbl.scroll_end(animate=False, immediate=True)

@@ -18,6 +18,7 @@ from tapewatch.classifier import classify_option_print, classify_share_print
 from tapewatch.config import resolve_symbol
 from tapewatch.models import (
     ET,
+    ActivityKind,
     DailyOptionsLedger,
     MarketSession,
     OptionChainSnapshot,
@@ -51,6 +52,7 @@ class PolygonProvider(DataProvider):
         self._sem = asyncio.Semaphore(5)
         self._fallback = YahooProvider()
         self._seen_trade_ids: set[str] = set()
+        self._option_volumes: dict[str, int] = {}
         self._day_ledger = DailyOptionsLedger()
 
     async def close(self) -> None:
@@ -59,11 +61,14 @@ class PolygonProvider(DataProvider):
 
     def reset_for_new_day(self, trading_day: date) -> None:
         self._seen_trade_ids.clear()
+        self._option_volumes.clear()
         self._day_ledger = DailyOptionsLedger()
         self._fallback.reset_for_new_day(trading_day)
 
     def seed_captured_option_volumes(self, captured: dict[str, int]) -> None:
         self._fallback.seed_captured_option_volumes(captured)
+        for contract, volume in captured.items():
+            self._option_volumes[contract] = max(volume, self._option_volumes.get(contract, 0))
 
     async def health_check(self, symbols: list[str]) -> ProviderHealth:
         t0 = time.monotonic()
@@ -170,7 +175,7 @@ class PolygonProvider(DataProvider):
         snapshots: dict[str, TickerSnapshot],
         initial: bool = False,
     ) -> list[OptionPrint]:
-        async def _opts_for(sym: str) -> list[OptionPrint]:
+        async def _opts_for(sym: str) -> list[OptionPrint] | None:
             spec = resolve_symbol(sym)
             async with self._sem:
                 try:
@@ -179,10 +184,12 @@ class PolygonProvider(DataProvider):
                         params={"limit": 100},
                     )
                     if r.status_code != 200:
-                        return []
+                        return None
                     rows: list[dict[str, Any]] = r.json().get("results") or []
                 except Exception:
-                    return []
+                    return None
+            if not rows:
+                return None
             out: list[OptionPrint] = []
             now = datetime.now(UTC)
             trading_day = resolve_trading_day(now)
@@ -199,34 +206,60 @@ class PolygonProvider(DataProvider):
                 ctype: Literal["CALL", "PUT"] = "CALL" if ctype_raw == "CALL" else "PUT"
                 strike = float(det.get("strike_price") or 0.0)
                 exp_s = str(det.get("expiration_date") or "")
-                px = float(lt.get("price") or day.get("close") or 0.0)
-                sz = int(lt.get("size") or day.get("volume") or 0)
-                vol = int(day.get("volume") or sz)
+                ns = int(lt.get("sip_timestamp") or 0)
+                px = float(lt.get("price") or 0.0)
+                sz = int(lt.get("size") or 0)
+                vol = int(day.get("volume") or 0)
+                execution = ns > 0 and px > 0 and sz > 0
+                if not execution:
+                    px = float(day.get("close") or px)
+                    ns = int(day.get("last_updated") or ns)
+                ts = datetime.fromtimestamp(ns / 1e9, tz=UTC) if ns > 0 else now
+                trade_day = ts.astimezone(ET).date()
+                previous = self._option_volumes.get(csym) if trade_day == trading_day else None
+                if not execution:
+                    sz = vol - (previous or 0)
                 vwap_raw = day.get("vwap")
                 vwap = float(vwap_raw) if vwap_raw and float(vwap_raw) > 0 else None
                 oi = int(row.get("open_interest") or 0)
-                if strike <= 0 or not exp_s or px <= 0 or sz <= 0:
+                if strike <= 0 or not exp_s or px <= 0:
                     continue
                 try:
                     exp_d = date.fromisoformat(exp_s)
                 except ValueError:
                     continue
-                ns = int(lt.get("sip_timestamp") or 0)
-                ts = datetime.fromtimestamp(ns / 1e9, tz=UTC) if ns > 0 else now
+                if trade_day == trading_day and vol > 0:
+                    self._option_volumes[csym] = max(previous or 0, vol)
                 if vol > 0:
                     self._day_ledger.record_contract(
                         symbol=spec.display,
                         contract_symbol=csym,
                         contract_type=ctype,
-                        trade_day=ts.astimezone(ET).date(),
+                        trade_day=trade_day,
                         trading_day=trading_day,
                         volume=vol,
                         price=px,
                         vwap=vwap,
                     )
+                if sz <= 0:
+                    continue
+                if execution:
+                    pid = _make_id("pgopt", csym, ns, px, sz)
+                    activity = ActivityKind.EXECUTION
+                else:
+                    pid = _make_id("pgday", csym, trade_day, vol)
+                    activity = (
+                        ActivityKind.BACKFILL
+                        if initial or previous is None or trade_day != trading_day
+                        else ActivityKind.ESTIMATE
+                    )
+                if pid in self._seen_trade_ids:
+                    continue
+                self._seen_trade_ids.add(pid)
                 out.append(
                     classify_option_print(
-                        print_id=_make_id("pgopt", csym, ns, px, sz),
+                        print_id=pid,
+                        activity=activity,
                         symbol=spec.display,
                         source_symbol=spec.tape_symbol,
                         contract_symbol=csym,
@@ -242,8 +275,7 @@ class PolygonProvider(DataProvider):
                         open_interest=oi,
                         implied_volatility=row.get("implied_volatility"),
                         underlying_price=float(ua["price"]) if ua.get("price") else None,
-                        today=now.date(),
-                        is_live=True,
+                        today=trade_day,
                     )
                 )
             snap = snapshots.get(spec.display)
@@ -252,11 +284,18 @@ class PolygonProvider(DataProvider):
             return out
 
         batches = await asyncio.gather(*(_opts_for(s) for s in symbols))
-        merged = [p for b in batches for p in b]
-        if merged:
-            merged.sort(key=lambda p: (p.timestamp, p.premium), reverse=True)
-            return merged
-        return await self._fallback.fetch_options_tape(symbols, snapshots, initial=initial)
+        merged = [p for b in batches if b for p in b]
+        missing = [s for s, batch in zip(symbols, batches, strict=True) if batch is None]
+        if missing:
+            self._fallback.seed_captured_option_volumes(self._option_volumes)
+            fallback = await self._fallback.fetch_options_tape(missing, snapshots, initial=initial)
+            merged.extend(fallback)
+            for p in fallback:
+                if p.timestamp.astimezone(ET).date() == resolve_trading_day():
+                    self._option_volumes[p.contract_symbol] = max(
+                        self._option_volumes.get(p.contract_symbol, 0), p.volume
+                    )
+        return sorted(merged, key=lambda p: (p.timestamp, p.premium), reverse=True)
 
     async def fetch_option_chain(
         self,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 
 import pytest
@@ -11,7 +11,14 @@ from textual.widgets import DataTable, Static
 from tapewatch.app import TapeWatchApp
 from tapewatch.classifier import classify_option_print, classify_share_print
 from tapewatch.config import Settings
-from tapewatch.models import MarketSession, OptionPrint, SharePrint, TickerSnapshot
+from tapewatch.models import (
+    ET,
+    MarketSession,
+    OptionPrint,
+    SharePrint,
+    TickerSnapshot,
+    resolve_trading_day,
+)
 from tapewatch.providers.yahoo import YahooProvider
 
 
@@ -153,7 +160,8 @@ async def test_unselected_ticker_is_never_evicted_by_high_volume_tickers(tmp_pat
         enable_background_tasks=False,
     )
 
-    today = datetime.now(UTC)
+    # Keep simulated morning trades in one ET session even when pytest runs near midnight.
+    today = datetime.combine(resolve_trading_day(), time(12), tzinfo=ET)
     async with app.run_test(size=(168, 44)) as pilot:
         app.snapshots["SPY"] = TickerSnapshot(
             symbol="SPY", spot_symbol="SPY", tape_symbol="SPY", price=700.0
