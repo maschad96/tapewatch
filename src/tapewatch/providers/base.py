@@ -19,6 +19,7 @@ class DataProvider(ABC):
     """Unified async interface for live shares & options tape providers."""
 
     name: str = "base"
+    options_interval: float = 8.0
 
     @abstractmethod
     async def close(self) -> None:

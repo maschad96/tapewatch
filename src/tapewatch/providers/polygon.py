@@ -16,6 +16,7 @@ import httpx
 
 from tapewatch.classifier import classify_option_print, classify_share_print
 from tapewatch.config import resolve_symbol
+from tapewatch.feed import Continuity, OptionBatch, PollReport
 from tapewatch.models import (
     ET,
     ActivityKind,
@@ -53,6 +54,7 @@ class PolygonProvider(DataProvider):
         self._fallback = YahooProvider()
         self._seen_trade_ids: set[str] = set()
         self._option_volumes: dict[str, int] = {}
+        self._continuity = Continuity()
         self._day_ledger = DailyOptionsLedger()
 
     async def close(self) -> None:
@@ -62,6 +64,7 @@ class PolygonProvider(DataProvider):
     def reset_for_new_day(self, trading_day: date) -> None:
         self._seen_trade_ids.clear()
         self._option_volumes.clear()
+        self._continuity = Continuity()
         self._day_ledger = DailyOptionsLedger()
         self._fallback.reset_for_new_day(trading_day)
 
@@ -174,9 +177,12 @@ class PolygonProvider(DataProvider):
         symbols: list[str],
         snapshots: dict[str, TickerSnapshot],
         initial: bool = False,
-    ) -> list[OptionPrint]:
+    ) -> OptionBatch:
+        reports: dict[str, PollReport] = {}
+
         async def _opts_for(sym: str) -> list[OptionPrint] | None:
             spec = resolve_symbol(sym)
+            observed: set[str] = set()
             async with self._sem:
                 try:
                     r = await self._client.get(
@@ -185,13 +191,15 @@ class PolygonProvider(DataProvider):
                     )
                     if r.status_code != 200:
                         return None
-                    rows: list[dict[str, Any]] = r.json().get("results") or []
+                    payload = r.json()
+                    rows: list[dict[str, Any]] = payload.get("results") or []
                 except Exception:
                     return None
             if not rows:
                 return None
             out: list[OptionPrint] = []
             now = datetime.now(UTC)
+            previous_contracts = self._continuity.start(sym, now, self.options_interval)
             trading_day = resolve_trading_day(now)
             for row in rows:
                 det = row.get("details") or {}
@@ -228,8 +236,9 @@ class PolygonProvider(DataProvider):
                     exp_d = date.fromisoformat(exp_s)
                 except ValueError:
                     continue
-                if trade_day == trading_day and vol > 0:
-                    self._option_volumes[csym] = max(previous or 0, vol)
+                if trade_day == trading_day and vol > 0 and vol >= (previous or 0):
+                    observed.add(csym)
+                    self._option_volumes[csym] = vol
                 if vol > 0:
                     self._day_ledger.record_contract(
                         symbol=spec.display,
@@ -250,7 +259,10 @@ class PolygonProvider(DataProvider):
                     pid = _make_id("pgday", csym, trade_day, vol)
                     activity = (
                         ActivityKind.BACKFILL
-                        if initial or previous is None or trade_day != trading_day
+                        if initial
+                        or previous is None
+                        or trade_day != trading_day
+                        or csym not in previous_contracts
                         else ActivityKind.ESTIMATE
                     )
                 if pid in self._seen_trade_ids:
@@ -278,6 +290,11 @@ class PolygonProvider(DataProvider):
                         today=trade_day,
                     )
                 )
+            self._continuity.finish(sym, now, observed)
+            self._fallback.continuity.interrupt(sym)
+            reports[sym] = PollReport(
+                self.name, True, limited=bool(payload.get("next_url")), completed_at=now
+            )
             snap = snapshots.get(spec.display)
             if snap is not None and rows:
                 snap.daily_options = self._day_ledger.summary_for(spec.display, trading_day)
@@ -287,15 +304,20 @@ class PolygonProvider(DataProvider):
         merged = [p for b in batches if b for p in b]
         missing = [s for s, batch in zip(symbols, batches, strict=True) if batch is None]
         if missing:
+            for sym in missing:
+                self._continuity.interrupt(sym)
+            self._fallback.options_interval = self.options_interval
             self._fallback.seed_captured_option_volumes(self._option_volumes)
             fallback = await self._fallback.fetch_options_tape(missing, snapshots, initial=initial)
+            reports.update(fallback.reports)
             merged.extend(fallback)
             for p in fallback:
                 if p.timestamp.astimezone(ET).date() == resolve_trading_day():
                     self._option_volumes[p.contract_symbol] = max(
                         self._option_volumes.get(p.contract_symbol, 0), p.volume
                     )
-        return sorted(merged, key=lambda p: (p.timestamp, p.premium), reverse=True)
+        merged.sort(key=lambda p: (p.timestamp, p.premium), reverse=True)
+        return OptionBatch(merged, reports)
 
     async def fetch_option_chain(
         self,

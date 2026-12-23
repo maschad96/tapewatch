@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date
+from datetime import UTC, date, datetime
 
 from rich.text import Text
 
@@ -17,6 +17,15 @@ from tapewatch.models import (
     OptionPrint,
     SharePrint,
     resolve_trading_day,
+)
+from tapewatch.relative import (
+    SPAN,
+    RelativeVolume,
+    Volume,
+    baseline,
+    captured_volume,
+    compare,
+    window_start,
 )
 from tapewatch.scanner import flow_series, strike_totals
 from tapewatch.scanner_views import ScannerScreen, number, signed
@@ -108,11 +117,14 @@ class CaptureScreen(SymbolScreen):
                     break
         self.capture_day = day
         self.title_line(f"{ticker_label(self.symbol)}   ·   {day} ET")
+        await self.draw(shares, options)
+
+    def filter_options(self, options: list[OptionPrint]) -> list[OptionPrint]:
         options = [p for p in options if self.desk.matches_signal(p)]
         estimated = any(p.activity != ActivityKind.EXECUTION for p in options)
         info = "Includes estimates / aggregates" if estimated else "Captured activity"
         self.note.update(f"{info}    ·    Options filter  {self.filter_label}")
-        await self.draw(shares, options)
+        return options
 
     async def draw(self, shares: list[SharePrint], options: list[OptionPrint]) -> None:
         raise NotImplementedError
@@ -122,13 +134,67 @@ class FlowScreen(CaptureScreen):
     heading = "Flow Chart"
     table_id = "flow-table"
 
+    def __init__(self, symbol: str) -> None:
+        super().__init__(symbol)
+        self._slot: tuple[str, datetime] | None = None
+        self._past: list[Volume] = []
+
+    def _signature(self) -> tuple[str | None, ...]:
+        # Re-evaluate even during a quiet interval when neither tape gains a row.
+        return (
+            *super()._signature(),
+            str(int(datetime.now(UTC).timestamp() // SPAN.total_seconds())),
+        )
+
+    async def _rvol(self, shares: list[SharePrint], options: list[OptionPrint]) -> Text:
+        p = palette()
+        start = window_start(self.capture_day, datetime.now(UTC))
+        line = Text().append("RVOL  ", style=f"bold {p.accent}")
+        if not start:
+            line.append("Waiting for the first full interval at 09:35 ET", style=p.muted)
+            return line
+        key = self.symbol, start
+        if key != self._slot:
+            self._past = await asyncio.to_thread(baseline, self.desk.storage, self.symbol, start)
+            self._slot = key
+        current = await asyncio.to_thread(captured_volume, start, shares, options)
+        line.append(f"{start:%H:%M}–{start + SPAN:%H:%M} ET", style=p.ink)
+        line.append("   ·   All captures   ·   Same five minutes on prior days", style=p.muted)
+
+        def metric(label: str, result: RelativeVolume) -> None:
+            line.append(f"\n{label:<11}", style=p.text)
+            if result.current is None:
+                line.append("—   Missing one or more minutes", style=p.muted)
+            elif result.ratio is None:
+                line.append(
+                    f"—   {result.current:,} captured   ·   No comparable history", style=p.muted
+                )
+            else:
+                line.append(
+                    f"{result.ratio:.2f}×", style=f"bold {p.hot if result.ratio >= 2 else p.ink}"
+                )
+                unit = "day" if result.sessions == 1 else "days"
+                line.append(
+                    f"   {result.current:,} vs {result.average:,.0f} avg"
+                    f"   ·   {result.sessions} {unit}",
+                    style=p.text,
+                )
+
+        metric("Shares", compare(current.shares, [v.shares for v in self._past]))
+        metric("Contracts", compare(current.contracts, [v.contracts for v in self._past]))
+        return line
+
     async def draw(self, shares: list[SharePrint], options: list[OptionPrint]) -> None:
+        rvol = await self._rvol(shares, options)
+        options = self.filter_options(options)
         width = max(12, min(160, self.app.size.width - 47))
         series = await asyncio.to_thread(flow_series, shares, options, width)
         self.columns("Series", ">Latest", "Intraday  →", ">Low", ">High")
         self.grid.show_cursor = False
         if not series:
-            self.summary.update("No captured intraday activity for this ticker.")
+            self.summary.update(
+                Text("No matching intraday activity for this ticker.\n").append(rvol)
+            )
             return
         p = palette()
         snap = self.desk.snapshots.get(self.symbol)
@@ -136,7 +202,7 @@ class FlowScreen(CaptureScreen):
         label = f"{span}   ·   {len(shares):,} share rows   ·   {len(options):,} option rows"
         if snap and snap.divergent and self.capture_day == resolve_trading_day():
             label += "   ≠ Shares and options diverge"
-        self.summary.update(label)
+        self.summary.update(Text(label + "\n\n", style=p.text).append(rvol))
 
         def trace(name: str, values: list[float | None], color: str, dollars: bool) -> None:
             samples = [v for v in values if v is not None]
@@ -177,6 +243,7 @@ class HeatmapScreen(CaptureScreen):
         self.strikes: list[float] = []
 
     async def draw(self, shares: list[SharePrint], options: list[OptionPrint]) -> None:
+        options = self.filter_options(options)
         totals = await asyncio.to_thread(strike_totals, options)
         # Preserve the inspected strike and its screen position when new expiries
         # or strikes arrive, even if a different cell becomes the new peak.

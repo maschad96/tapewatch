@@ -29,6 +29,8 @@ from tapewatch.classifier import (
     format_trade_count,
 )
 from tapewatch.config import Settings, WatchlistStore
+from tapewatch.feed import FeedMonitor
+from tapewatch.feed_view import FeedScreen, feed_line
 from tapewatch.filters import FiltersModal
 from tapewatch.models import (
     ET,
@@ -45,6 +47,7 @@ from tapewatch.models import (
     TradeSide,
     resolve_trading_day,
 )
+from tapewatch.preferences import Preferences, PreferenceStore, Scan
 from tapewatch.providers import DataProvider, YahooProvider, build_provider
 from tapewatch.replay_view import ReplayScreen
 from tapewatch.scanner import OptionFilters
@@ -53,6 +56,7 @@ from tapewatch.scanner_views import (
     ContractScreen,
     HotScreen,
 )
+from tapewatch.settings_views import ScannersModal
 from tapewatch.storage import TapeStorage
 from tapewatch.themes import MIDNIGHT, PALETTES, palette
 from tapewatch.widgets import (
@@ -118,6 +122,7 @@ class TapeWatchApp(App[None]):
 
     AUTO_FOCUS = "#shares-table"
     BINDINGS = [
+        Binding("u", "feed_health", "Feed Health"),
         Binding("h", "hot_contracts", "Hot Contracts"),
         Binding("b", "smart_alerts", "Smart Alerts"),
         Binding("g", "gamma", "Gamma Exposure"),
@@ -125,6 +130,7 @@ class TapeWatchApp(App[None]):
         Binding("k", "strike_heatmap", "Strike Heatmap"),
         Binding("z", "replay", "Session Replay"),
         Binding("i", "custom_filters", "Custom Filters"),
+        Binding("j", "saved_scanners", "Saved Scanners"),
         Binding("l", "toggle_sidebar", "Sidebar"),
         Binding("y", "select_theme", "Theme"),
         Binding("a", "add_ticker", "Add Ticker"),
@@ -178,16 +184,22 @@ class TapeWatchApp(App[None]):
         super().__init__()
         for key, colors in PALETTES.items():
             self.register_theme(colors.theme(key))
-        self.theme = "midnight"
-        self.sidebar = False
-        self._premium_max = 0.0
         self.settings = settings or Settings()
+        self.preference_store = PreferenceStore(self.settings.resolved_watchlist_path)
+        self.preferences = prefs = self.preference_store.load()
+        self.theme = prefs.theme if prefs.theme in PALETTES else "midnight"
+        self.sidebar = prefs.sidebar
+        self._premium_max = 0.0
         self.watchlist_store = WatchlistStore(self.settings.resolved_watchlist_path)
         self.storage = TapeStorage(
             self.settings.resolved_db_path, max_per_table=self.settings.max_prints * 2
         )
         self.provider: DataProvider = provider or build_provider(self.settings)
         self._enable_bg = enable_background_tasks
+        self._poll_lock = asyncio.Lock()
+        interval = max(self.settings.quote_interval, self.settings.options_interval)
+        self.provider.options_interval = interval
+        self.feed = FeedMonitor(self.settings.quote_interval, interval)
 
         if tickers_override is not None:
             self.tickers: list[str] = list(tickers_override)
@@ -219,26 +231,24 @@ class TapeWatchApp(App[None]):
         self._options_scroll_held: bool = False
         self._dirty_ui: bool = False
         self._dirty_metrics: bool = False
-        self.alerts = AlertBook()
+        self.alerts = AlertBook(self.preferences)
         self.desktop_enabled = False
         self._last_notification = float("-inf")
         self._pending_alerts: list[Alert] = []
-        self.option_filters = OptionFilters()
         self._inspected_item: tuple[Literal["share", "option"], str] | None = None
 
-        self.active_ticker: str | None = None  # None = ALL watched tickers
-        self.sentiment_filter: SentimentFilter = SentimentFilter.ALL
+        self.active_ticker = prefs.ticker if prefs.ticker in self.tickers else None
         self.paused: bool = False
-        self.zoom_mode: Literal["split", "shares", "options"] = "split"
+        self.zoom_mode = prefs.zoom
         self.chain_mode: bool = False
-        self.chain_zoom: Literal["split", "calls", "puts"] = "split"
+        self.chain_zoom = prefs.chain_zoom
         self.chain_symbol: str | None = None
         self.chain_expirations: list[date] = []
         self.chain_snapshots: dict[date, OptionChainSnapshot] = {}
         self.chain_expanded: set[date] = set()
         self.chain_loading_exps: set[date] = set()
         self.chain_active_exp: date | None = None
-        self.chain_strike_window: int | None = CHAIN_STRIKE_WINDOWS[0]
+        self.chain_strike_window: int | None = prefs.strikes
         self._chain_row_meta: dict[
             str, tuple[Literal["exp", "strike"], date, OptionChainRow | None]
         ] = {}
@@ -294,6 +304,10 @@ class TapeWatchApp(App[None]):
 
     def compose(self) -> ComposeResult:
         yield HeaderPulseBar(id="header-bar")
+        feed_bar = Static("", id="feed-bar", markup=False)
+        # Keep semantic colors when Textual applies its default styling to click targets.
+        feed_bar.auto_links = False
+        yield feed_bar
         with Horizontal(id="workspace"):
             yield HorizontalScroll(id="watchlist-strip")
             with Horizontal(id="tapes-container"):
@@ -321,12 +335,23 @@ class TapeWatchApp(App[None]):
                                 cell_padding=0,
                             )
         yield SentimentInspector(id="inspector")
-        yield ShortcutBar(id="shortcuts")
+        shortcuts = ShortcutBar(id="shortcuts")
+        shortcuts.auto_links = False
+        yield shortcuts
 
     async def on_mount(self) -> None:
         self._setup_tables()
         self.theme_changed_signal.subscribe(self, self._repaint_theme)
+        self.query_one("#watchlist-strip").set_class(self.sidebar, "sidebar")
         await self._rebuild_watchlist_strip()
+        self._set_footer()
+        self._apply_zoom()
+        self.call_after_refresh(self._reveal_ticker)
+        if self.preference_store.blocked:
+            self.notify(
+                "Could not read preferences. Using session defaults without saving.",
+                severity="warning",
+            )
 
         # Prune stale multi-day history off the UI thread and hydrate recent per-symbol today rows
         today_day = resolve_trading_day()
@@ -381,6 +406,7 @@ class TapeWatchApp(App[None]):
                 await asyncio.to_thread(self.storage.save_options, op_batch)
 
     async def on_unmount(self) -> None:
+        self._remember_workspace()
         for task in self._bg_tasks:
             task.cancel()
         for task in self._bg_tasks:
@@ -540,52 +566,69 @@ class TapeWatchApp(App[None]):
         return captured
 
     async def _refresh_cycle(self, *, initial: bool = False, include_options: bool = True) -> None:
-        if not self.tickers:
+        async with self._poll_lock:
+            try:
+                await self._poll_symbols(list(self.tickers), initial, include_options)
+            except Exception as exc:
+                # Keep the polling loop alive on a failed write or chain refresh.
+                self.last_error = f"Capture failed ({type(exc).__name__})"
+                self._render_header()
+
+    async def _poll_symbols(self, symbols: list[str], initial: bool, include_options: bool) -> None:
+        if not symbols:
             return
+        warnings: list[str] = []
+        if initial:
+            self.provider.seed_captured_option_volumes(self._captured_option_volumes_today())
         try:
-            if initial:
-                self.provider.seed_captured_option_volumes(self._captured_option_volumes_today())
-            snaps, delta_shares = await self.provider.fetch_quotes(self.tickers, self.snapshots)
-            for sym, snap in snaps.items():
-                self.snapshots[sym] = snap
+            snaps, delta_shares = await self.provider.fetch_quotes(symbols, self.snapshots)
+        except Exception:
+            self.feed.record_quotes(symbols, set(), datetime.now(UTC), self.provider.name)
+            warnings.append("Quotes")
+        else:
+            self.feed.record_quotes(symbols, set(snaps), datetime.now(UTC), self.provider.name)
+            self.snapshots.update((s, v) for s, v in snaps.items() if s in self.tickers)
             if delta_shares:
                 self._ingest_shares(delta_shares, persist=True, scan=not initial)
 
-            if initial:
-                init_shares = await self.provider.fetch_initial_shares(self.tickers, self.snapshots)
-                if init_shares:
-                    live_minutes = {
-                        (p.symbol, int(p.timestamp.timestamp()) // 60)
-                        for sym in self.tickers
-                        for p in self._shares_by_sym.get(sym, ())
-                        if p.is_live
-                    }
-                    if live_minutes:
-                        init_shares = [
-                            p
-                            for p in init_shares
-                            if (p.symbol, int(p.timestamp.timestamp()) // 60) not in live_minutes
-                        ]
-                    if init_shares:
-                        self._ingest_shares(init_shares, persist=True, scan=False)
+        if initial:
+            try:
+                bars = await self.provider.fetch_initial_shares(symbols, self.snapshots)
+            except Exception:
+                warnings.append("Share history")
+            else:
+                live_minutes = {
+                    (p.symbol, int(p.timestamp.timestamp()) // 60)
+                    for sym in symbols
+                    for p in self._shares_by_sym.get(sym, ())
+                    if p.is_live
+                }
+                missing = [
+                    p
+                    for p in bars
+                    if (p.symbol, int(p.timestamp.timestamp()) // 60) not in live_minutes
+                ]
+                if missing:
+                    self._ingest_shares(missing, persist=True, scan=False)
 
-            if include_options:
-                opt_prints = await self.provider.fetch_options_tape(
-                    self.tickers, self.snapshots, initial=initial
+        if include_options:
+            try:
+                prints = await self.provider.fetch_options_tape(
+                    symbols, self.snapshots, initial=initial
                 )
-                if opt_prints:
-                    await self._capture_options(opt_prints, initial=initial)
-                if self.chain_mode and self.chain_symbol:
-                    await self._refresh_open_chain_expirations(force=False)
+            except Exception:
+                self.feed.record_options(symbols, None, datetime.now(UTC), self.provider.name)
+                warnings.append("Options")
+            else:
+                self.feed.record_options(symbols, prints, datetime.now(UTC), self.provider.name)
+                if prints:
+                    await self._capture_options(prints, initial=initial)
+            if self.chain_mode and self.chain_symbol in symbols:
+                await self._refresh_open_chain_expirations(force=False)
 
-            self.last_error = ""
-            self._sync_stats_to_snapshots()
-            self._render_all()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self.last_error = f"Feed warning: {exc}"
-            self._render_header()
+        self.last_error = ", ".join(warnings) + " unavailable" if warnings else ""
+        self._sync_stats_to_snapshots()
+        self._render_all()
 
     async def _ws_loop(self) -> None:
         try:
@@ -622,8 +665,9 @@ class TapeWatchApp(App[None]):
         today_day = resolve_trading_day()
         if today_day > self._active_day:
             self._active_day = today_day
-            self.alerts = AlertBook()
+            self.alerts = AlertBook(self.preferences)
             self._pending_alerts.clear()
+            self.feed.symbols.clear()
             self._shares_by_sym.clear()
             self._options_by_sym.clear()
             self._flow_stats.clear()
@@ -930,20 +974,61 @@ class TapeWatchApp(App[None]):
             return False
         return self.matches_signal(item)
 
+    @property
+    def option_filters(self) -> OptionFilters:
+        return self.preferences.scan.filters
+
+    @property
+    def sentiment_filter(self) -> SentimentFilter:
+        return self.preferences.scan.sentiment
+
     def matches_signal(self, item: SharePrint | OptionPrint) -> bool:
-        if isinstance(item, OptionPrint) and not self.option_filters.matches(item):
-            return False
-        if self.sentiment_filter == SentimentFilter.BULLISH:
-            return item.sentiment.is_bullish
-        if self.sentiment_filter == SentimentFilter.BEARISH:
-            return item.sentiment.is_bearish
-        if self.sentiment_filter == SentimentFilter.UNUSUAL:
-            return item.is_unusual
-        if self.sentiment_filter == SentimentFilter.WHALE:
-            return item.is_whale
+        return self.preferences.scan.matches(item)
+
+    def _workspace(self, base: Preferences) -> Preferences:
+        return base.model_copy(
+            update={
+                "theme": self.theme,
+                "sidebar": self.sidebar,
+                "ticker": self.active_ticker,
+                "zoom": self.zoom_mode,
+                "chain_zoom": self.chain_zoom,
+                "strikes": self.chain_strike_window,
+            }
+        )
+
+    def _remember_workspace(self) -> None:
+        # Coalesce ticker and layout changes until the next clock tick or clean exit.
+        if self._workspace(self.preferences) != self.preferences:
+            self.save_preferences(self.preferences, session_fallback=True)
+
+    def save_preferences(self, settings: Preferences, *, session_fallback: bool = False) -> bool:
+        updated = self._workspace(settings)
+        try:
+            self.preference_store.save(updated)
+        except OSError:
+            if not session_fallback:
+                return False
+            if not self.preference_store.blocked and self.is_running:
+                self.notify(
+                    "Preferences could not be saved. Changes apply this session.",
+                    severity="warning",
+                )
+        old = self.preferences
+        self.preferences = updated
+        if old.default_rule != updated.default_rule or old.overrides != updated.overrides:
+            self._pending_alerts.clear()
+        self.alerts.configure(updated)
         return True
 
+    def _apply_scan(self, scan: Scan, name: str | None = None) -> None:
+        selected = self.preferences.model_copy(update={"scan": scan, "active": name})
+        self.save_preferences(selected, session_fallback=True)
+        self._inspected_item = None
+        self._render_all(reset_scroll=True)
+
     def _tick_clock(self) -> None:
+        self._remember_workspace()
         if not self.is_running or len(self.screen_stack) != 1:
             return
         self._render_header()
@@ -1140,6 +1225,10 @@ class TapeWatchApp(App[None]):
             if s.session in (MarketSession.PRE, MarketSession.POST):
                 session = s.session
 
+        health = self.feed.summary(self.tickers, datetime.now(UTC))
+        self.query_one("#feed-bar", Static).update(
+            feed_line(health, self.size.width, self.preferences.active or "")
+        )
         ws_live = isinstance(self.provider, YahooProvider) and self.provider.ws_connected
         self.query_one("#header-bar", HeaderPulseBar).render_status(
             provider=self.provider.name,
@@ -2319,19 +2408,8 @@ class TapeWatchApp(App[None]):
         return added
 
     async def _hydrate_new_symbols(self, symbols: list[str]) -> None:
-        try:
-            snaps, _ = await self.provider.fetch_quotes(symbols, self.snapshots)
-            for k, v in snaps.items():
-                self.snapshots[k] = v
-            sh = await self.provider.fetch_initial_shares(symbols, self.snapshots)
-            op = await self.provider.fetch_options_tape(symbols, self.snapshots, initial=True)
-            self._ingest_shares(sh, persist=True, scan=False)
-            await self._capture_options(op, initial=True)
-            self._recompute_flow_metrics()
-            self._render_all()
-        except Exception as exc:
-            self.last_error = f"Error loading {', '.join(symbols)}: {exc}"
-            self._render_header()
+        async with self._poll_lock:
+            await self._poll_symbols([s for s in symbols if s in self.tickers], True, True)
 
     def action_remove_ticker(self) -> None:
         if not self.tickers:
@@ -2355,6 +2433,7 @@ class TapeWatchApp(App[None]):
             self.active_ticker = None
         self.snapshots.pop(symbol, None)
         self.alerts.forget(symbol)
+        self.feed.symbols.pop(symbol, None)
         for old_sh in self._shares_by_sym.pop(symbol, ()):
             self._share_ids.discard(old_sh.id)
         for old_op in self._options_by_sym.pop(symbol, ()):
@@ -2417,6 +2496,9 @@ class TapeWatchApp(App[None]):
 
         return await asyncio.to_thread(load)
 
+    def action_feed_health(self) -> None:
+        self.push_screen(FeedScreen())
+
     def action_hot_contracts(self) -> None:
         self.push_screen(HotScreen())
 
@@ -2441,32 +2523,39 @@ class TapeWatchApp(App[None]):
         else:
             self.notify("Add a ticker to view premium by strike.")
 
+    def replay_alert(self, alert: Alert) -> None:
+        self.push_screen(ReplayScreen(alert))
+
     def action_replay(self) -> None:
         self.push_screen(ReplayScreen())
 
+    def action_saved_scanners(self) -> None:
+        def use(name: str | None) -> None:
+            if name is not None and name != self.preferences.active:
+                self._apply_scan(self.preferences.scanners[name], name)
+            else:
+                self._render_header()
+
+        self.push_screen(ScannersModal(), use)
+
     def action_custom_filters(self) -> None:
         def apply(selection: tuple[OptionFilters, SentimentFilter] | None) -> None:
-            if selection is not None:
-                self.option_filters, self.sentiment_filter = selection
-                self._inspected_item = None
-                self._render_all(reset_scroll=True)
+            if selection is not None and Scan(*selection) != self.preferences.scan:
+                self._apply_scan(Scan(*selection))
 
         self.push_screen(FiltersModal(self.option_filters, self.sentiment_filter), apply)
 
     def action_cycle_filter(self) -> None:
         idx = FILTER_ORDER.index(self.sentiment_filter)
-        self.sentiment_filter = FILTER_ORDER[(idx + 1) % len(FILTER_ORDER)]
-        self._inspected_item = None
-        self._render_all(reset_scroll=True)
+        self._apply_scan(Scan(self.option_filters, FILTER_ORDER[(idx + 1) % len(FILTER_ORDER)]))
 
     def action_toggle_whale_filter(self) -> None:
-        self.sentiment_filter = (
+        signal = (
             SentimentFilter.ALL
             if self.sentiment_filter == SentimentFilter.WHALE
             else SentimentFilter.WHALE
         )
-        self._inspected_item = None
-        self._render_all(reset_scroll=True)
+        self._apply_scan(Scan(self.option_filters, signal))
 
     def action_toggle_pause(self) -> None:
         self.paused = not self.paused
@@ -2506,7 +2595,6 @@ class TapeWatchApp(App[None]):
         same_symbol = self.chain_symbol == sym and bool(self.chain_expirations)
         self.chain_symbol = sym
         self.chain_mode = True
-        self.chain_zoom = "split"
         self._apply_chain_visibility()
         if same_symbol:
             self._render_chain_pane()

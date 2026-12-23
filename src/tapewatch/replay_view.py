@@ -9,9 +9,11 @@ from datetime import date
 from rich.text import Text
 from textual.binding import Binding
 
+from tapewatch.alerts import Alert
 from tapewatch.classifier import format_dollars
+from tapewatch.config import ticker_label
 from tapewatch.models import ET, OptionPrint
-from tapewatch.replay import Replay
+from tapewatch.replay import Entry, RecordingRef, Replay
 from tapewatch.scanner_views import ScannerScreen, number, origin
 from tapewatch.themes import palette
 from tapewatch.widgets import format_et_time, premium_bar, sentiment_style
@@ -27,6 +29,8 @@ class ReplayScreen(ScannerScreen):
         ("1", "speed(1)", "1×"),
         ("2", "speed(5)", "5×"),
         ("3", "speed(20)", "20×"),
+        ("a", "anchor", "Jump to alert"),
+        ("r", "lead_in", "Play lead-in"),
         ("comma", "day(1)", "Earlier"),
         ("full_stop", "day(-1)", "Later"),
         Binding("left", "step(-1)", "Previous event", priority=True),
@@ -35,8 +39,16 @@ class ReplayScreen(ScannerScreen):
         Binding("end", "seek(True)", "End", priority=True),
     ]
 
-    def __init__(self) -> None:
+    def __init__(self, alert: Alert | None = None) -> None:
         super().__init__()
+        self.alert = alert
+        self.trigger = (alert.trigger or alert.contract) if alert else None
+        self.anchor_index: int | None = None
+        if alert:
+            self.heading = "Alert Replay"
+            self.shortcuts = (
+                "a  Alert   r  Play from −60s   Space  Pause/play   ←/→  Step   1/2/3  Speed"
+            )
         self.days: list[date] = []
         self.day_index = 0
         self.playback: Replay | None = None
@@ -56,6 +68,11 @@ class ReplayScreen(ScannerScreen):
         self.set_interval(0.2, self._tick)
 
     async def _open(self) -> None:
+        if self.alert:
+            stamp = self.trigger.timestamp if self.trigger else self.alert.timestamp
+            self.days = [stamp.astimezone(ET).date()]
+            await self._load_day()
+            return
         symbols = self.desk.scanner_scope
         days = await asyncio.to_thread(self.desk.storage.recorded_days, symbols)
         shares, options = self.desk.recent_activity(symbols)
@@ -71,21 +88,71 @@ class ReplayScreen(ScannerScreen):
         self._drawn = -1
         self.grid.clear()
         day = self.days[self.day_index]
-        symbols = self.desk.scanner_scope
+        symbols = [self.alert.symbol] if self.alert else self.desk.scanner_scope
         scope = symbols[0] if len(symbols) == 1 else "WATCHLIST"
-        self.title_line(f"{scope}   ·   {day} ET   ·   Day {self.day_index + 1}/{len(self.days)}")
+        if self.alert:
+            self.title_line(f"{ticker_label(scope)}   ·   {day} ET   ·   {self.alert.kind}")
+        else:
+            self.title_line(
+                f"{scope}   ·   {day} ET   ·   Day {self.day_index + 1}/{len(self.days)}"
+            )
         self.summary.update("Loading session…")
         shares, options = self.desk.recent_activity(symbols)
         entries = await asyncio.to_thread(
             self.desk.storage.replay_index, symbols, day, [*shares, *options]
         )
         if not entries:
-            self.summary.update("No readable activity in this session.")
+            if self.alert:
+                self.footer.update(Text("Esc  Back to alerts", style=palette().accent))
+            self.summary.update(
+                "No recording remains for this alert."
+                if self.alert
+                else "No readable activity in this session."
+            )
             return
         self.playback = await asyncio.to_thread(Replay, entries, self.speed)
         self.playback.speed = self.speed
         self._last_clock = time.monotonic()
+        if self.alert:
+            self.anchor_index = next(
+                (i for i, e in enumerate(self.playback.events) if self._matches_trigger(e)), None
+            )
+            if self.anchor_index is None:
+                self.note.update("Original event unavailable · Showing nearest recorded time")
+            else:
+                self.note.update(f"◆ {self.alert.message}   ·   Read only")
+            self.action_anchor()
+        else:
+            self._draw()
+
+    def _matches_trigger(self, entry: Entry) -> bool:
+        option = entry.option if isinstance(entry, RecordingRef) else isinstance(entry, OptionPrint)
+        return bool(
+            self.trigger
+            and option == isinstance(self.trigger, OptionPrint)
+            and entry.id == self.trigger.id
+        )
+
+    def _seek_alert(self, lead: int) -> None:
+        replay = self.playback
+        if not self.alert or not replay:
+            return
+        stamp = self.trigger.timestamp if self.trigger else self.alert.timestamp
+        if self.anchor_index is not None:
+            stamp = replay.events[self.anchor_index].timestamp
+        else:
+            stamp = min(replay.events, key=lambda e: abs(e.timestamp - stamp)).timestamp
+        replay.seek((stamp - replay.start).total_seconds() - lead)
+        replay.paused = lead == 0
+        self._last_clock = time.monotonic()
+        self._drawn = -1
         self._draw()
+
+    def action_anchor(self) -> None:
+        self._seek_alert(0)
+
+    def action_lead_in(self) -> None:
+        self._seek_alert(60)
 
     def action_day(self, step: int) -> None:
         if len(self.days) > 1:
@@ -108,6 +175,9 @@ class ReplayScreen(ScannerScreen):
         if self.playback:
             self._tick()
             if self.playback.finished:
+                if self.alert:
+                    self.action_lead_in()
+                    return
                 self.playback.seek(0)
                 self.playback.paused = False
             else:
@@ -134,7 +204,7 @@ class ReplayScreen(ScannerScreen):
         if replay is None:
             return
         p = palette()
-        status = "COMPLETE" if replay.finished else "PAUSED" if replay.paused else "PLAY"
+        status = "PAUSED" if replay.paused else "COMPLETE" if replay.finished else "PLAY"
         line = Text(
             f"{status}   {replay.speed}×   {format_et_time(replay.timestamp)} ET    ",
             style=f"bold {p.accent}",
@@ -143,6 +213,9 @@ class ReplayScreen(ScannerScreen):
         line.append(premium_bar(progress, 1, 16).ljust(16, "·"), style=p.put)
         count = replay.count
         line.append(f"   {count:,} / {len(replay.events):,} rows", style=p.text)
+        if self.trigger:
+            offset = (replay.timestamp - self.trigger.timestamp).total_seconds()
+            line.append(f"   ◆ {offset:+.0f}s from alert", style=f"bold {p.hot}")
         self.summary.update(line)
         if count == self._drawn:
             return
@@ -151,18 +224,31 @@ class ReplayScreen(ScannerScreen):
 
     async def _page(self, replay: Replay, count: int) -> None:
         keys = replay.events[max(0, count - 150) : count]
+        # A single poll can contain more than a page of simultaneous events.
+        if self.anchor_index is not None and self.anchor_index < count - 150:
+            entry = replay.events[self.anchor_index]
+            if entry.timestamp == replay.timestamp:
+                keys[0] = entry
         page = await asyncio.to_thread(self.desk.storage.replay_page, keys)
         if self.playback is not replay or self._drawn != count:
             return
         p = palette()
         self.grid.clear()
-        for event in reversed(page):
+        self.grid.show_cursor = False
+        highlight = None
+        for row, event in enumerate(reversed(page)):
+            trigger = self._matches_trigger(event)
+            if trigger:
+                highlight = row
             if isinstance(event, OptionPrint):
                 label, value, color = event.contract_label, event.premium, p.put
             else:
                 label, value, color = "SHARES", event.notional, p.accent
             self.grid.add_row(
-                Text(format_et_time(event.timestamp), style=p.muted),
+                Text(
+                    ("◆ " if trigger else "") + format_et_time(event.timestamp),
+                    style=f"bold {p.hot}" if trigger else p.muted,
+                ),
                 origin(event.activity),
                 Text(event.display_symbol, style=f"bold {p.ink}"),
                 Text(label, style=color),
@@ -172,3 +258,6 @@ class ReplayScreen(ScannerScreen):
                 Text(event.sentiment.short_label, style=sentiment_style(event.sentiment)),
                 Text(" ".join(event.tags), style=p.hot if event.is_whale else p.muted),
             )
+        if highlight is not None and replay.paused:
+            self.grid.show_cursor = True
+            self.center_row(highlight)

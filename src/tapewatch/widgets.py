@@ -424,6 +424,7 @@ class ShortcutBar(Static):
                 ("b", "Alerts", "smart_alerts"),
                 ("p", "Resume" if self.paused else "Pause", "toggle_pause"),
                 ("i", "Filters", "custom_filters"),
+                ("j", "Scans", "saved_scanners"),
                 ("g", "GEX", "gamma"),
                 ("v", "Flow", "flow_chart"),
                 ("k", "Heat", "strike_heatmap"),
@@ -966,8 +967,10 @@ class HelpModal(ModalScreen[None]):
         legend.append("SCANNER  ·  Esc returns to the previous view\n", style=f"bold {p.accent}")
         legend.append(
             "  h Hot Contracts     b Smart Alerts       g Gamma Exposure\n"
-            "  v Flow Chart        k Strike Heatmap     z Session Replay\n"
-            "  i Custom filters    Enter on a strike opens the focused contract\n"
+            "  v Flow + RVOL       k Strike Heatmap     z Session Replay\n"
+            "  i Custom filters    j Saved scanners     u Feed health\n"
+            "  b then e Rules      b then z Replay the selected alert\n"
+            "  Enter on a strike opens the focused contract\n"
             "  ≠ Shares and options disagree. Desktop alerts are opt-in under b.\n\n",
             style=p.text,
         )

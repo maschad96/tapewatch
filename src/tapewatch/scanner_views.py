@@ -15,8 +15,10 @@ from textual.widgets import DataTable, Static
 from tapewatch.alerts import Alert, AlertKind
 from tapewatch.classifier import format_count, format_dollars
 from tapewatch.config import ticker_label
+from tapewatch.feed import State, age_label
 from tapewatch.models import ET, ActivityKind, OptionPrint
 from tapewatch.scanner import REPEAT_COUNT, WINDOWS, HotContract, hot_contracts
+from tapewatch.settings_views import RulesModal
 from tapewatch.themes import palette
 from tapewatch.widgets import format_et_time, premium_bar, sentiment_style, side_style
 
@@ -87,10 +89,14 @@ class ScannerScreen(ModalScreen[None]):
         yield self.note
         yield self.footer
 
-    def title_line(self, context: str = "", shortcuts: str | None = None) -> None:
+    def title_line(self, context: str | Text = "", shortcuts: str | None = None) -> None:
         p = palette()
         line = Text(f"◆ TAPEWATCH   /   {self.heading.upper()}", style=f"bold {p.accent}")
-        line.append(f"   {context}", style=f"bold {p.ink}")
+        line.append("   ")
+        if isinstance(context, Text):
+            line.append_text(context)
+        else:
+            line.append(context, style=f"bold {p.ink}")
         self.banner.update(line)
         self.footer.update(Text("Esc  Back    " + (shortcuts or self.shortcuts), style=p.accent))
 
@@ -172,15 +178,29 @@ class HotScreen(ScannerScreen):
         filtered = (op for op in self._events.values() if self.desk.matches_signal(op))
         ranked = hot_contracts(filtered, reference, self.window)
         scope = symbols[0] if len(symbols) == 1 else "WATCHLIST"
-        clock = "CAPTURE" if self.at_capture else "LIVE"
-        self.title_line(
-            f"{scope}   {self.window}m   {clock} {reference.astimezone(ET):%m/%d %H:%M:%S} ET"
-        )
+        health = self.desk.feed.summary(symbols, now)
+        clock = "LIVE" if health.options == State.OK else health.options.value
+        if self.at_capture:
+            clock = "CAPTURE"
+        p = palette()
+        color = {
+            State.OK: p.up,
+            State.PARTIAL: p.hot,
+            State.WAIT: p.muted,
+            State.MISSED: p.down,
+            State.STALE: p.down,
+        }[health.options]
+        title = Text(f"{scope}   {self.window}m   ", style=f"bold {p.ink}")
+        title.append(clock, style=p.accent if self.at_capture else color)
+        title.append(f" {reference.astimezone(ET):%m/%d %H:%M:%S} ET")
+        self.title_line(title)
         divergent = [
             s for s in symbols if s in self.desk.snapshots and self.desk.snapshots[s].divergent
         ]
         unit = "contract" if len(ranked) == 1 else "contracts"
         label = f"{len(ranked)} {unit}  ·  {self.filter_label}  ·  EXEC + EST only"
+        if not self.at_capture:
+            label += f"   ·   Options {age_label(health.option_age)}   Coverage {health.coverage}"
         if divergent and not self.at_capture:
             label += "   ≠ Shares vs options  " + ", ".join(divergent)
         self.summary.update(label)
@@ -265,8 +285,13 @@ class HotScreen(ScannerScreen):
 class AlertsScreen(ScannerScreen):
     heading = "Smart Alerts"
     table_id = "alerts-table"
-    shortcuts = "Space  Desktop on/off    Enter  Contract history"
-    BINDINGS = [("space", "desktop", "Desktop"), ("b", "desktop", "Desktop")]
+    shortcuts = "e  Rules    z  Replay alert    Enter  Contract    Space  Desktop on/off"
+    BINDINGS = [
+        ("space", "desktop", "Desktop"),
+        ("b", "desktop", "Desktop"),
+        ("e", "rules", "Rules"),
+        ("z", "replay", "Replay alert"),
+    ]
 
     def __init__(self) -> None:
         super().__init__()
@@ -275,6 +300,13 @@ class AlertsScreen(ScannerScreen):
     def on_mount(self) -> None:
         self._update_alerts()
         self.set_interval(1, self._update_alerts)
+
+    def action_rules(self) -> None:
+        self.app.push_screen(RulesModal(), lambda _: self._update_alerts())
+
+    def action_replay(self) -> None:
+        if self.grid.cursor_row < len(self.items):
+            self.desk.replay_alert(self.items[self.grid.cursor_row])
 
     def action_desktop(self) -> None:
         self.desk.toggle_desktop()
@@ -287,17 +319,27 @@ class AlertsScreen(ScannerScreen):
         status = "ON" if self.desk.desktop_enabled else "OFF"
         self.title_line(f"WATCHLIST   ·   Desktop {status}")
         items = list(self.desk.alerts.history)
+        prefs = self.desk.preferences
+        health = self.desk.feed.summary(self.desk.tickers, datetime.now(UTC))
+        rule = prefs.default_rule
+        count = f"{len(items)} alerts" if items else "No alerts yet"
+        if len(items) == 1:
+            count = "1 alert"
+        custom = ", ".join(prefs.overrides) or "None"
+        self.summary.update(
+            f"{count}   ·   Quotes {health.quotes}   Options {health.options}   ·   "
+            f"Default  {rule.scanner or 'All signals'}   ·   Overrides  {custom}"
+        )
+        self.note.update(
+            "EXEC whales only   ·   Repeat and reversal window 5m   ·   "
+            "Linked scanners monitor options only"
+        )
         if items == self.items and self.grid.columns:
             return
         cursor = self.grid.cursor_row
         selected = self.items[cursor] if cursor and cursor < len(self.items) else None
         self.items = items
         self.columns("Time ET", "Alert", "Symbol", "Kind", "Activity")
-        self.summary.update(
-            "Monitoring live watchlist · All signals"
-            if items
-            else "Monitoring live watchlist · No alerts yet"
-        )
         p = palette()
         for item in items:
             self.grid.add_row(
@@ -312,9 +354,6 @@ class AlertsScreen(ScannerScreen):
             )
         if selected in items:
             self.grid.move_cursor(row=items.index(selected), animate=False)
-        self.note.update(
-            "Whales require EXEC · Repeat ≥3 updates / 5m · Reversal ≥$50K directional premium"
-        )
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         event.stop()

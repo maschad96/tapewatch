@@ -14,11 +14,11 @@ from enum import StrEnum
 from tapewatch.classifier import format_dollars
 from tapewatch.config import ticker_label
 from tapewatch.models import ET, ActivityKind, OptionPrint, SharePrint
-from tapewatch.scanner import REPEAT_COUNT, repeat_count
+from tapewatch.preferences import Preferences
+from tapewatch.scanner import repeat_count
 
 WINDOW = timedelta(minutes=5)
 MAX_AGE = timedelta(seconds=90)
-MIN_REVERSAL_PREMIUM = 50_000
 
 
 class AlertKind(StrEnum):
@@ -35,6 +35,7 @@ class Alert:
     detail: str
     activity: ActivityKind
     contract: OptionPrint | None = None
+    trigger: SharePrint | OptionPrint | None = None
 
     @property
     def message(self) -> str:
@@ -61,12 +62,25 @@ def _origin(prints: Iterable[OptionPrint]) -> ActivityKind:
 class AlertBook:
     """Evaluate each polling batch together to avoid false mid-batch flips."""
 
-    def __init__(self) -> None:
+    def __init__(self, preferences: Preferences | None = None) -> None:
+        self.preferences = preferences or Preferences()
         self.history: deque[Alert] = deque(maxlen=250)
         self._recent: dict[str, dict[str, OptionPrint]] = defaultdict(dict)
         self._trend: dict[str, tuple[int, datetime, ActivityKind]] = {}
         self._cooldowns: dict[tuple[AlertKind, str, str], datetime] = {}
         self.unread = 0
+
+    def configure(self, preferences: Preferences) -> None:
+        """Do not mix signals evaluated under different rules in the same window."""
+        tracked = set(self._recent) | {k[1] for k in self._cooldowns}
+        for symbol in tracked:
+            old = self.preferences.rule_for(symbol)
+            if old != preferences.rule_for(symbol) or (
+                old.scanner
+                and self.preferences.scanners[old.scanner] != preferences.scanners.get(old.scanner)
+            ):
+                self.forget(symbol)
+        self.preferences = preferences
 
     def forget(self, symbol: str) -> None:
         self._recent.pop(symbol, None)
@@ -76,7 +90,7 @@ class AlertBook:
     def observe(self, events: Iterable[SharePrint | OptionPrint], now: datetime) -> list[Alert]:
         emitted: list[Alert] = []
         cutoff = now - WINDOW
-        self._cooldowns = {k: t for k, t in self._cooldowns.items() if t > cutoff}
+        self._cooldowns = {k: t for k, t in self._cooldowns.items() if t > now}
 
         def record(alert: Alert) -> None:
             key = (
@@ -86,12 +100,16 @@ class AlertBook:
             )
             if key in self._cooldowns:
                 return
-            self._cooldowns[key] = now
+            delay = self.preferences.rule_for(alert.symbol).cooldown
+            if delay:
+                self._cooldowns[key] = now + timedelta(seconds=delay)
             self.history.appendleft(alert)
             self.unread = min(len(self.history), self.unread + 1)
             emitted.append(alert)
 
-        touched: dict[str, set[str]] = defaultdict(set)
+        # A delayed print can complete a repeat even when a later trade was already seen.
+        # Anchor replay to a newly accepted event from this batch.
+        touched: dict[str, dict[str, OptionPrint]] = defaultdict(dict)
         for p in events:
             if (
                 not p.is_observation
@@ -99,12 +117,23 @@ class AlertBook:
                 or p.timestamp.astimezone(ET).date() != now.astimezone(ET).date()
             ):
                 continue
+            rule = self.preferences.rule_for(p.symbol)
+            if rule.scanner is not None and (
+                not isinstance(p, OptionPrint)
+                or not self.preferences.scanners[rule.scanner].matches(p)
+            ):
+                continue
             if isinstance(p, OptionPrint):
                 if p.id in self._recent[p.symbol]:
                     continue
                 self._recent[p.symbol][p.id] = p
-                touched[p.symbol].add(p.contract_symbol)
-            if p.is_whale:
+                current = touched[p.symbol].get(p.contract_symbol)
+                if current is None or (current.timestamp, current.volume) < (p.timestamp, p.volume):
+                    touched[p.symbol][p.contract_symbol] = p
+                value, threshold = p.premium, rule.option_premium
+            else:
+                value, threshold = p.notional, rule.share_notional
+            if p.activity == ActivityKind.EXECUTION and 0 < threshold <= value:
                 detail = (
                     f"{p.contract_label} · {format_dollars(p.premium)}"
                     if isinstance(p, OptionPrint)
@@ -118,10 +147,12 @@ class AlertBook:
                         detail,
                         p.activity,
                         p if isinstance(p, OptionPrint) else None,
+                        p,
                     )
                 )
 
         for symbol, contracts in touched.items():
+            rule = self.preferences.rule_for(symbol)
             recent = {k: p for k, p in self._recent[symbol].items() if p.timestamp > cutoff}
             self._recent[symbol] = recent
             grouped: dict[str, list[OptionPrint]] = defaultdict(list)
@@ -134,10 +165,10 @@ class AlertBook:
                 elif op.sentiment.is_bearish:
                     bear += op.premium
 
-            for group in grouped.values():
+            for contract, group in grouped.items():
                 count = repeat_count(group)
-                if count >= REPEAT_COUNT:
-                    last = max(group, key=lambda p: p.timestamp)
+                if 0 < rule.repeat_count <= count:
+                    last = contracts[contract]
                     record(
                         Alert(
                             AlertKind.REPEAT,
@@ -146,11 +177,16 @@ class AlertBook:
                             f"{last.contract_label} · {count} updates in 5m",
                             _origin(group),
                             last,
+                            last,
                         )
                     )
 
             total = bull + bear
-            if total < MIN_REVERSAL_PREMIUM or abs(bull - bear) < total * 0.20:
+            if (
+                not 0 < rule.reversal_premium <= total
+                or bull == bear
+                or abs(bull - bear) < total * rule.imbalance_pct / 100
+            ):
                 continue
             direction = 1 if bull > bear else -1
             origin = _origin(recent.values())
@@ -165,6 +201,7 @@ class AlertBook:
                         symbol,
                         f"{label} · 5m net {format_dollars(bull - bear)}",
                         ActivityKind.ESTIMATE if old[2] == ActivityKind.ESTIMATE else origin,
+                        trigger=max(contracts.values(), key=lambda p: p.timestamp),
                     )
                 )
         return emitted

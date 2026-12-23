@@ -11,6 +11,14 @@ Screen {
     text-wrap: nowrap;
 }
 
+#feed-bar {
+    height: 1;
+    background: $tw-stripe;
+    padding: 0 1;
+    text-wrap: nowrap;
+    pointer: pointer;
+}
+
 #workspace {
     height: 1fr;
     width: 100%;
@@ -401,4 +409,67 @@ FiltersModal {
 #filters-box Button {
     min-width: 9;
     width: 1fr;
+}
+
+/* Scanner library and alert preferences */
+ScannersModal, RulesModal {
+    align: center middle;
+    background: rgba(5, 8, 15, 0.78);
+}
+
+.settings-box {
+    width: 78;
+    max-width: 100%;
+    height: auto;
+    max-height: 100%;
+    background: $tw-panel;
+    border: round $tw-accent;
+    padding: 1 2;
+    scrollbar-size: 1 1;
+}
+
+.settings-box Button {
+    width: 1fr;
+    min-width: 9;
+}
+
+.settings-status {
+    color: $tw-muted;
+    height: auto;
+    min-height: 2;
+    margin-top: 1;
+}
+
+#scanner-list {
+    height: 10;
+    margin-bottom: 1;
+    background: $tw-surface;
+    border: round $tw-rule;
+}
+
+#scanner-list > .option-list--option-highlighted {
+    background: $tw-selection;
+}
+
+#scanner-list.empty {
+    height: 3;
+}
+
+#rules-box .filter-row > Static {
+    width: 16;
+}
+
+#rules-box .filter-row > Static.right-label {
+    width: 19;
+    padding-left: 3;
+}
+
+SettingsModal.short .settings-box {
+    padding: 0 1;
+}
+
+SettingsModal.short #modal-title, SettingsModal.short #modal-hint,
+SettingsModal.short #scanner-list, SettingsModal.short .settings-status,
+SettingsModal.short #modal-buttons {
+    margin: 0;
 }

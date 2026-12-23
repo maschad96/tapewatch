@@ -153,6 +153,7 @@ class AlpacaProvider(DataProvider):
         snapshots: dict[str, TickerSnapshot],
         initial: bool = False,
     ) -> list[OptionPrint]:
+        self._fallback.options_interval = self.options_interval
         return await self._fallback.fetch_options_tape(symbols, snapshots, initial=initial)
 
     async def fetch_option_chain(

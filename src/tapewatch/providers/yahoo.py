@@ -13,6 +13,7 @@ import time
 import urllib.parse
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, date, datetime, timedelta
+from datetime import time as wall_time
 from pathlib import Path
 from typing import Any, Literal
 
@@ -26,6 +27,7 @@ from tapewatch.classifier import (
     classify_share_print,
 )
 from tapewatch.config import SymbolSpec, resolve_symbol
+from tapewatch.feed import Continuity, OptionBatch, PollReport
 from tapewatch.models import (
     ET,
     ActivityKind,
@@ -157,6 +159,7 @@ class YahooProvider(DataProvider):
         self._prev_ext_time: dict[str, int] = {}
         self._prev_opt_vol: dict[str, int] = {}
         self._seeded_opt_symbols: set[str] = set()
+        self.continuity = Continuity()
         self._exp_ts_map: dict[tuple[str, date], int] = {}
         self._day_ledger = DailyOptionsLedger()
         self._ws_connected: bool = False
@@ -169,6 +172,7 @@ class YahooProvider(DataProvider):
         self._prev_ext_time.clear()
         self._prev_opt_vol.clear()
         self._seeded_opt_symbols.clear()
+        self.continuity = Continuity()
         self._day_ledger = DailyOptionsLedger()
 
     def _ensure_provider_day(self, trading_day: date) -> None:
@@ -282,13 +286,17 @@ class YahooProvider(DataProvider):
             snaps, _ = await self.fetch_quotes(check_syms, {})
             opts = await self.fetch_options_tape(check_syms[:2], snaps, initial=True)
             dt_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            covered = sum(len(r.received) for r in opts.reports.values())
+            requested = sum(len(r.requested) for r in opts.reports.values())
+            complete = sum(r.ok and not r.partial for r in opts.reports.values())
             return ProviderHealth(
                 provider=self.name,
-                ok=len(snaps) > 0,
+                ok=len(snaps) == len(check_syms) and complete == len(opts.reports),
                 latency_ms=dt_ms,
                 message=(
-                    f"Live quotes OK ({len(snaps)}/{len(check_syms)} tickers), "
-                    f"options chain OK ({len(opts)} recent prints)"
+                    f"Quotes {len(snaps)}/{len(check_syms)} tickers, "
+                    f"complete chains {complete}/{len(opts.reports)} tickers, "
+                    f"expiry coverage {covered}/{requested}"
                 ),
                 streaming=True,
                 tickers_checked=len(snaps),
@@ -299,7 +307,7 @@ class YahooProvider(DataProvider):
                 provider=self.name,
                 ok=False,
                 latency_ms=dt_ms,
-                message=f"Yahoo check failed: {exc}",
+                message=f"Yahoo check failed ({type(exc).__name__})",
                 streaming=False,
                 tickers_checked=0,
             )
@@ -359,6 +367,8 @@ class YahooProvider(DataProvider):
             session = _map_session(tape_q.get("marketState") or spot_q.get("marketState"))
             spot_price, spot_chg, spot_chg_pct = _extract_active_price(spot_q, session)
             tape_price, _, _ = _extract_active_price(tape_q, session)
+            if spot_price <= 0:
+                continue
             prev_close = float(
                 (spot_q.get("regularMarketPrice") if session == MarketSession.PRE else None)
                 or spot_q.get("regularMarketPreviousClose")
@@ -486,16 +496,19 @@ class YahooProvider(DataProvider):
             async with self._sem:
                 try:
                     encoded = urllib.parse.quote(spec.tape_symbol, safe="")
-                    data = await self._get_json(
-                        f"https://query2.finance.yahoo.com/v8/finance/chart/{encoded}",
-                        {"interval": "1m", "range": "1d", "includePrePost": "true"},
-                    )
+                    url = f"https://query2.finance.yahoo.com/v8/finance/chart/{encoded}"
+                    for period in ("1d", "5d"):
+                        data = await self._get_json(
+                            url, {"interval": "1m", "range": period, "includePrePost": "true"}
+                        )
+                        results = data.get("chart", {}).get("result") or []
+                        if results and results[0].get("timestamp"):
+                            break
+                    else:
+                        return []
                 except Exception:
                     return []
 
-            results = data.get("chart", {}).get("result") or []
-            if not results:
-                return []
             res = results[0]
             meta = res.get("meta", {})
             timestamps = res.get("timestamp") or []
@@ -512,57 +525,50 @@ class YahooProvider(DataProvider):
             reg_start = int(reg.get("start") or 0)
             reg_end = int(reg.get("end") or 0)
 
-            # Compute session VWAP over regular+extended valid bars with volume, while preserving
-            # ALL pre-market price ticks (04:00-09:29 ET where Yahoo reports volume=0) AND ALL
-            # regular/post-market volume bars so full-day reconciliation always reaches 04:00 ET.
+            # Before a symbol's first print the daily chart can be empty. In a
+            # multi-day response keep only the most recent session with valid prices.
+            target_day = resolve_trading_day(datetime.now(UTC))
+            latest_day = max(
+                (
+                    datetime.fromtimestamp(ts, ET).date()
+                    for ts, close in zip(timestamps, closes, strict=False)
+                    if close and close > 0
+                ),
+                default=None,
+            )
+            if latest_day is None or latest_day > target_day:
+                return []
+            prior = latest_day < target_day
+            if reg_start and datetime.fromtimestamp(reg_start, ET).date() != latest_day:
+                reg_start = int(datetime.combine(latest_day, wall_time(9, 30), ET).timestamp())
+                reg_end = int(datetime.combine(latest_day, wall_time(16), ET).timestamp())
+
             pv_sum = 0.0
             v_sum = 0
-            all_day_bars: list[tuple[int, float, float, int]] = []
-            target_day = resolve_trading_day(datetime.now(UTC))
+            tail: list[tuple[int, float, float, int]] = []
             for ts, o, h, lo, c, v in zip(
                 timestamps, opens, highs, lows, closes, volumes, strict=False
             ):
-                if c is None or c <= 0:
+                if c is None or c <= 0 or datetime.fromtimestamp(ts, ET).date() != latest_day:
                     continue
                 ts_i = int(ts)
-                bar_day = datetime.fromtimestamp(ts_i, tz=ET).date()
-                if bar_day < target_day and target_day.weekday() < 5:
-                    continue
-                hi = float(h) if h else float(c)
-                lw = float(lo) if lo else float(c)
-                op = float(o) if o else float(c)
+                hi = float(h or c)
+                lw = float(lo or c)
+                op = float(o or c)
                 cl = float(c)
-                vol_i = int(v) if v is not None else 0
+                vol_i = int(v or 0)
                 if vol_i > 0:
                     pv_sum += ((hi + lw + cl) / 3.0) * vol_i
                     v_sum += vol_i
-                    all_day_bars.append((ts_i, op, cl, vol_i))
+                    tail.append((ts_i, op, cl, vol_i))
                 elif (reg_start and ts_i < reg_start) or (reg_end and ts_i >= reg_end):
-                    # Extended-hours 1m bar (pre/post-market where Yahoo omits minute volume)
-                    all_day_bars.append((ts_i, op, cl, 1))
-
-            # Fallback on holidays/weekends if range=1d bars belong to the latest completed session
-            if not all_day_bars:
-                for ts, o, _h, _lo, c, v in zip(
-                    timestamps, opens, highs, lows, closes, volumes, strict=False
-                ):
-                    if c is None or c <= 0:
-                        continue
-                    ts_i = int(ts)
-                    op = float(o) if o else float(c)
-                    cl = float(c)
-                    vol_i = int(v) if v is not None else 0
-                    if vol_i > 0:
-                        all_day_bars.append((ts_i, op, cl, vol_i))
-                    elif (reg_start and ts_i < reg_start) or (reg_end and ts_i >= reg_end):
-                        all_day_bars.append((ts_i, op, cl, 1))
+                    # Extended-hours minute bars can omit volume.
+                    tail.append((ts_i, op, cl, 1))
 
             snap = snapshots.get(spec.display)
-            if snap is not None and v_sum > 0:
+            if not prior and snap is not None and v_sum > 0:
                 snap.vwap = round(pv_sum / v_sum, 4)
 
-            # Backfill ALL 1m bars of the current trading day (04:00 ET pre-market + 09:30+ RTH)
-            tail = all_day_bars
             prints: list[SharePrint] = []
             prev_c: float | None = None
             for ts, op, cl, vol_i in tail:
@@ -588,12 +594,12 @@ class YahooProvider(DataProvider):
                     bar_open=op,
                     session=sess,
                     is_live=False,
-                    extra_tags=("1M",),
+                    extra_tags=("1M", f"{latest_day:%m/%d}") if prior else ("1M",),
                 )
                 prints.append(pr)
                 prev_c = cl
 
-            if tail:
+            if tail and not prior:
                 self._prev_share_price[spec.tape_symbol] = tail[-1][2]
             return prints
 
@@ -607,8 +613,9 @@ class YahooProvider(DataProvider):
         symbols: list[str],
         snapshots: dict[str, TickerSnapshot],
         initial: bool = False,
-    ) -> list[OptionPrint]:
+    ) -> OptionBatch:
         now = datetime.now(UTC)
+        reports = {symbol: PollReport(self.name, False) for symbol in symbols}
         # Keep only contracts that actually traded recently (last 4 days covers weekends/holidays)
         fresh_cutoff = int((now - timedelta(days=4)).timestamp())
 
@@ -649,7 +656,8 @@ class YahooProvider(DataProvider):
             # Fetch up to 6 near-term expirations on initial/reconcile passes (4 on routine polls)
             # so current trading day Put vs Call totals and history cover 0DTE, weekly, & monthly.
             max_exps = 6 if initial else 4
-            if len(exp_dates) > 1:
+            targets = list(dict.fromkeys(exp_dates[:max_exps]))
+            if len(targets) > 1:
                 encoded = urllib.parse.quote(spec.tape_symbol, safe="")
 
                 async def _fetch_exp(exp_ts_val: int) -> list[dict[str, Any]]:
@@ -661,22 +669,48 @@ class YahooProvider(DataProvider):
                             )
                             r_exp = d_exp.get("optionChain", {}).get("result") or []
                             if r_exp and r_exp[0].get("options"):
-                                return list(r_exp[0]["options"])
+                                return [
+                                    row
+                                    for row in r_exp[0]["options"]
+                                    if row.get("expirationDate") == exp_ts_val
+                                ]
                         except Exception:
                             pass
                         return []
 
-                extra_sets = await asyncio.gather(*(_fetch_exp(e) for e in exp_dates[1:max_exps]))
+                extra_sets = await asyncio.gather(*(_fetch_exp(e) for e in targets[1:]))
                 for extra in extra_sets:
                     option_sets.extend(extra)
 
+            # An HTTP 200 with an empty or unrelated chain is still a missed expiry.
+            by_expiry = {
+                row["expirationDate"]: row
+                for row in option_sets
+                if row.get("expirationDate")
+                and (not targets or row["expirationDate"] in targets)
+                and any(
+                    c.get("contractSymbol") and c.get("strike")
+                    for side in ("calls", "puts")
+                    for c in row.get(side) or []
+                )
+            }
+            requested = tuple(datetime.fromtimestamp(ts, UTC).date() for ts in targets or by_expiry)
+            received = tuple(datetime.fromtimestamp(ts, UTC).date() for ts in by_expiry)
+            completed = datetime.now(UTC)
+            reports[sym] = PollReport(
+                self.name, bool(received), requested, received, completed_at=completed
+            )
+            if not received:
+                return []
+            previous = self.continuity.start(sym, completed, self.options_interval)
+            observed: set[str] = set()
             already_seeded = spec.tape_symbol in self._seeded_opt_symbols
             do_backfill = initial or not already_seeded
             out_prints: list[OptionPrint] = []
             today_candidates: list[tuple[int, float, OptionPrint]] = []
             prior_candidates: list[tuple[int, float, OptionPrint]] = []
 
-            for opt_set in option_sets:
+            for opt_set in by_expiry.values():
                 exp_ts = int(opt_set.get("expirationDate") or 0)
                 if exp_ts <= 0:
                     continue
@@ -693,8 +727,12 @@ class YahooProvider(DataProvider):
                         last_px = _pos_float(c.get("lastPrice"))
                         strike = _pos_float(c.get("strike"))
                         trade_ts = int(c.get("lastTradeDate") or 0)
-                        if csym and c.get("volume") == 0:
-                            self._prev_opt_vol.setdefault(csym, 0)
+                        if (
+                            csym
+                            and c.get("volume") == 0
+                            and self._prev_opt_vol.setdefault(csym, 0) == 0
+                        ):
+                            observed.add(csym)
                         if not csym or vol <= 0 or last_px is None or strike is None:
                             continue
 
@@ -724,13 +762,15 @@ class YahooProvider(DataProvider):
 
                         is_today_trade = trade_day == trading_day
                         prev_vol = self._prev_opt_vol.get(csym) if is_today_trade else None
-                        if is_today_trade:
-                            # A delayed snapshot must never lower the high water mark.
-                            self._prev_opt_vol[csym] = max(prev_vol or 0, vol)
+                        if is_today_trade and vol >= (prev_vol or 0):
+                            # A correction below the high-water mark breaks continuity.
+                            observed.add(csym)
+                            self._prev_opt_vol[csym] = vol
 
                         # A reconciliation gap has no reliable intraday timing.
                         if prev_vol is not None and vol > prev_vol:
                             delta = vol - prev_vol
+                            gap = do_backfill or csym not in previous
                             pr = classify_option_print(
                                 print_id=_make_id("optlive", csym, trade_ts, vol),
                                 symbol=spec.display,
@@ -740,8 +780,8 @@ class YahooProvider(DataProvider):
                                 strike=strike,
                                 expiration=exp_day,
                                 timestamp=datetime.fromtimestamp(trade_ts, tz=UTC)
-                                if do_backfill
-                                else now,
+                                if gap
+                                else completed,
                                 price=last_px,
                                 size=delta,
                                 bid=bid,
@@ -751,7 +791,7 @@ class YahooProvider(DataProvider):
                                 implied_volatility=iv,
                                 underlying_price=spot if spot > 0 else None,
                                 today=trading_day,
-                                is_live=not do_backfill,
+                                is_live=not gap,
                                 activity=ActivityKind.ESTIMATE,
                             )
                             out_prints.append(pr)
@@ -807,6 +847,7 @@ class YahooProvider(DataProvider):
                 snap.daily_options = self._day_ledger.summary_for(spec.display, trading_day)
 
             self._seeded_opt_symbols.add(spec.tape_symbol)
+            self.continuity.finish(sym, completed, observed)
             if do_backfill or today_candidates:
                 if today_candidates:
                     # Keep 100% of every contract traded today across the scanned expirations
@@ -823,10 +864,21 @@ class YahooProvider(DataProvider):
 
             return out_prints
 
-        batches = await asyncio.gather(*(_one(s) for s in symbols))
+        async def _poll(sym: str) -> list[OptionPrint]:
+            try:
+                return await _one(sym)
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
+                # A malformed response for one symbol must not discard the other batches.
+                reports[sym] = PollReport(self.name, False)
+                return []
+            finally:
+                if not reports[sym].ok:
+                    self.continuity.interrupt(sym)
+
+        batches = await asyncio.gather(*(_poll(s) for s in symbols))
         merged = [p for batch in batches for p in batch]
         merged.sort(key=lambda p: (p.timestamp, p.premium), reverse=True)
-        return merged
+        return OptionBatch(merged, reports)
 
     async def fetch_option_chain(
         self,

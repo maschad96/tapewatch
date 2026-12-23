@@ -14,3 +14,4 @@ build/
 *.svg
 *.png
 !docs/images/*.png
+!previews/*.png

@@ -339,9 +339,10 @@ class TapeStorage:
         *,
         contract: str | None = None,
         options_only: bool = False,
+        interval: tuple[datetime, datetime] | None = None,
     ) -> tuple[list[SharePrint], list[OptionPrint]]:
-        """Read a full ET day or the retained history of one exact contract."""
-        if not symbols or (day is None and not contract):
+        """Read an ET day, a bounded interval or the history of one exact contract."""
+        if not symbols or (day is None and not contract and not interval):
             return [], []
         placeholders = ",".join("?" for _ in symbols)
         where = f"WHERE symbol IN ({placeholders})"
@@ -349,6 +350,9 @@ class TapeStorage:
         if day is not None:
             where += " AND ts >= ? AND ts < ?"
             params.extend(_day_bounds(day))
+        if interval is not None:
+            where += " AND ts >= ? AND ts < ?"
+            params.extend(t.astimezone(UTC).isoformat() for t in interval)
         shares: list[SharePrint] = []
         options: list[OptionPrint] = []
         with self._reader() as reader:
