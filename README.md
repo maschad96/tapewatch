@@ -4,6 +4,7 @@
 
 **A real-time terminal UI for monitoring live Equities Shares & Options tapes side by side — with institutional order-flow Bullish / Bearish classification.**
 
+[![CI](https://github.com/maschad96/tapewatch/actions/workflows/ci.yml/badge.svg)](https://github.com/maschad96/tapewatch/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-38bdf8?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Textual TUI](https://img.shields.io/badge/UI-Textual%20TUI-a855f7?style=flat-square)](https://textual.textualize.io/)
 [![Live Data](https://img.shields.io/badge/feed-Yahoo%20WS%20%7C%20Polygon%20%7C%20Alpaca-22c55e?style=flat-square)](#-market-data-providers)
